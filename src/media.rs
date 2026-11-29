@@ -9,7 +9,7 @@
 //! - Platform audio I/O via the PlatformAudioBridge callback
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::UdpSocket;
 
@@ -56,6 +56,14 @@ pub struct MobileMediaSession {
     on_hold: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     ssrc: u32,
+    /// The outbound sequence number and timestamp of the audio stream, shared
+    /// with the TX thread so a digit continues the stream (a jump inside one
+    /// SSRC corrupts the SRTP rollover estimate and the far end's replay window).
+    tx_seq: Arc<AtomicU16>,
+    tx_ts: Arc<AtomicU32>,
+    /// The telephone-event payload type digits go out on (RFC 4733), from the
+    /// peer's SDP. 101 until one names it.
+    dtmf_pt: Arc<AtomicU8>,
     // Stats
     packets_sent: Arc<AtomicU64>,
     packets_received: Arc<AtomicU64>,
@@ -302,6 +310,9 @@ impl MobileMediaSession {
             on_hold: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(true)),
             ssrc,
+            tx_seq: Arc::new(AtomicU16::new(::rand::random())),
+            tx_ts: Arc::new(AtomicU32::new(::rand::random())),
+            dtmf_pt: Arc::new(AtomicU8::new(101)),
             packets_sent: Arc::new(AtomicU64::new(0)),
             packets_received: Arc::new(AtomicU64::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
@@ -600,6 +611,8 @@ impl MobileMediaSession {
             let on_hold = self.on_hold.clone();
             let remote_addr = self.remote_addr.clone(); // shared with RX for symmetric RTP
             let ssrc = self.ssrc;
+            let tx_seq = self.tx_seq.clone();
+            let tx_ts = self.tx_ts.clone();
             let pt = codec.payload_type();
             let pkts_tx = self.packets_sent.clone();
             let bytes_tx = self.bytes_sent.clone();
@@ -625,8 +638,6 @@ impl MobileMediaSession {
                         }
                     };
 
-                    let mut seq: u16 = rand::random();
-                    let mut timestamp: u32 = rand::random();
                     let frame_duration = std::time::Duration::from_millis(20);
 
                     log::info!("RTP TX thread started, ssrc={}, pt={}", ssrc, pt);
@@ -711,6 +722,9 @@ impl MobileMediaSession {
                         }
 
                         // Encode
+                        let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+                        let timestamp = tx_ts.load(Ordering::Relaxed);
+                        tx_ts.store(timestamp.wrapping_add(frame_samples), Ordering::Relaxed);
                         let header = rtp_engine::rtp::RtpHeader::new(pt, seq, timestamp, ssrc);
                         let mut packet = header.to_bytes();
                         encoder.encode(&pcm, &mut packet);
@@ -744,9 +758,6 @@ impl MobileMediaSession {
                             pkts_tx.fetch_add(1, Ordering::Relaxed);
                             bytes_tx.fetch_add(packet.len() as u64, Ordering::Relaxed);
                         }
-
-                        seq = seq.wrapping_add(1);
-                        timestamp = timestamp.wrapping_add(frame_samples);
                     }
 
                     log::info!("RTP TX thread stopped");
@@ -820,33 +831,18 @@ impl MobileMediaSession {
         self.on_hold.store(on_hold, Ordering::Relaxed);
     }
 
+    /// Send an RFC 4733 digit: three event packets and two repeats of the end
+    /// packet, on the audio stream's SSRC and sequence, on the peer's
+    /// telephone-event type, and through the call's SRTP context when there is
+    /// one (a digit in the clear on an encrypted call is dropped as garbage).
     pub fn send_dtmf(&self, digit: &str) {
-        // Send RFC 2833 DTMF via the RTP socket
-        let event = match digit {
-            "0" => 0u8,
-            "1" => 1,
-            "2" => 2,
-            "3" => 3,
-            "4" => 4,
-            "5" => 5,
-            "6" => 6,
-            "7" => 7,
-            "8" => 8,
-            "9" => 9,
-            "*" => 10,
-            "#" => 11,
-            _ => {
-                log::warn!("Unknown DTMF digit: {}", digit);
-                return;
-            }
+        let Some(packets) = self.dtmf_packets(digit) else {
+            return;
         };
-
-        let digit_owned = digit.to_string();
         let socket = current_socket(&self.rtp_socket);
         let remote_addr = self.remote_addr.clone();
-        let ssrc = self.ssrc;
+        let digit_owned = digit.to_string();
 
-        // Spawn DTMF send on a background task
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -861,48 +857,72 @@ impl MobileMediaSession {
                     log::warn!("Cannot send DTMF: no remote address");
                     return;
                 }
-
-                let timestamp: u32 = rand::random();
-                let seq_base: u16 = rand::random();
-
-                // Send 3 DTMF packets with increasing duration
-                let durations = [160u16, 320, 480];
-                for (i, &duration) in durations.iter().enumerate() {
-                    let is_end = i == durations.len() - 1;
-                    let mut header = rtp_engine::rtp::RtpHeader::new(
-                        101, // telephone-event PT
-                        seq_base.wrapping_add(i as u16),
-                        timestamp,
-                        ssrc,
-                    );
-                    if i == 0 {
-                        header.marker = true;
-                    }
-
-                    let mut packet = header.to_bytes();
-                    // RFC 2833 payload: event, E bit + volume, duration
-                    let end_flag: u8 = if is_end { 0x80 } else { 0 };
-                    packet.push(event);
-                    packet.push(end_flag | 10); // volume = 10
-                    packet.push((duration >> 8) as u8);
-                    packet.push(duration as u8);
-
-                    let _ = socket.send_to(&packet, remote).await;
-
-                    // Retransmit end packet
-                    if is_end {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        let _ = socket.send_to(&packet, remote).await;
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        let _ = socket.send_to(&packet, remote).await;
-                    } else {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
+                for packet in &packets {
+                    let _ = socket.send_to(packet, remote).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-
-                log::info!("DTMF sent: {} (event={})", digit_owned, event);
+                log::info!("DTMF sent: {}", digit_owned);
             });
         });
+    }
+
+    /// The wire packets of one digit, protected when SRTP is on. `None` for
+    /// something that is not a digit.
+    fn dtmf_packets(&self, digit: &str) -> Option<Vec<Vec<u8>>> {
+        let event: u8 = match digit {
+            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => d.as_bytes()[0] - b'0',
+            "*" => 10,
+            "#" => 11,
+            _ => {
+                log::warn!("Unknown DTMF digit: {}", digit);
+                return None;
+            }
+        };
+        let pt = self.dtmf_pt.load(Ordering::Relaxed);
+        // One timestamp for the whole event: when the tone began, on the
+        // event clock (8 kHz, the rate our SDP offers).
+        let audio_rate = self.codec().clock_rate().max(1);
+        let ts =
+            (u64::from(self.tx_ts.load(Ordering::Relaxed)) * 8000 / u64::from(audio_rate)) as u32;
+        let ts = if audio_rate == 8000 {
+            self.tx_ts.load(Ordering::Relaxed)
+        } else {
+            ts
+        };
+        let mut packets = Vec::new();
+        for (i, duration) in [160u16, 320, 480].into_iter().enumerate() {
+            let end = i == 2;
+            let repeats = if end { 3 } else { 1 };
+            for _ in 0..repeats {
+                let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+                let mut header = rtp_engine::rtp::RtpHeader::new(pt, seq, ts, self.ssrc);
+                header.marker = i == 0;
+                let mut packet = header.to_bytes();
+                packet.push(event);
+                packet.push(if end { 0x80 } else { 0 } | 10);
+                packet.extend_from_slice(&duration.to_be_bytes());
+                let mut ctx = locked(&self.srtp_out);
+                if let Some(ctx) = ctx.as_mut() {
+                    match ctx.protect_rtp(&packet) {
+                        Ok(sealed) => packet = sealed,
+                        Err(e) => {
+                            log::warn!("SRTP: dropping a digit we could not protect: {e}");
+                            return None;
+                        }
+                    }
+                }
+                packets.push(packet);
+            }
+        }
+        Some(packets)
+    }
+
+    /// Send digits on the telephone-event payload type `sdp` names (the
+    /// peer's offer or answer). Without one the type stays what it was.
+    pub fn set_dtmf_pt_from_sdp(&self, sdp: &str) {
+        if let Some(pt) = parse_telephone_event_pt(sdp) {
+            self.dtmf_pt.store(pt, Ordering::Relaxed);
+        }
     }
 
     pub fn stats(&self) -> MediaStats {
@@ -938,6 +958,7 @@ impl MobileMediaSession {
     /// # Errors
     /// [`MobileError::MediaError`] if the peer's key material is unusable.
     pub fn apply_remote_sdp(&self, remote_sdp: &str) -> Result<(), MobileError> {
+        self.set_dtmf_pt_from_sdp(remote_sdp);
         let Some(remote_key) = rtp_engine::srtp::parse_sdp_crypto(remote_sdp) else {
             log::warn!("SRTP: the answer has no crypto line; media is plain RTP, NOT encrypted");
             return Ok(());
@@ -1526,6 +1547,18 @@ fn parse_sdp_remote(sdp: &str) -> Option<(SocketAddr, AudioCodec)> {
     }
 }
 
+/// The payload type an SDP maps to `telephone-event` (RFC 4733), if any.
+fn parse_telephone_event_pt(sdp: &str) -> Option<u8> {
+    sdp.lines().find_map(|l| {
+        let rest = l.trim().strip_prefix("a=rtpmap:")?;
+        let (pt, enc) = rest.split_once(' ')?;
+        enc.trim()
+            .to_ascii_lowercase()
+            .starts_with("telephone-event/")
+            .then(|| pt.parse().ok())?
+    })
+}
+
 /// Public wrapper for parse_sdp_remote.
 pub fn parse_sdp_remote_pub(sdp: &str) -> Option<(SocketAddr, AudioCodec)> {
     parse_sdp_remote(sdp)
@@ -1563,6 +1596,7 @@ pub async fn create_answer_session(
     let chosen = negotiate_codec(offer_sdp, preferred_codecs);
 
     let session = MobileMediaSession::new(remote_addr, chosen).await?;
+    session.set_dtmf_pt_from_sdp(offer_sdp);
 
     // Use the actual RTP socket for STUN so NAT mapping matches
     let local_ip = advertised_ip(
@@ -2908,5 +2942,83 @@ mod srtp_receive_tests {
         session.set_codec(answered);
         assert_eq!(session.codec_name(), "PCMU");
         assert_eq!(session.sample_rate(), 8000);
+    }
+}
+
+#[cfg(test)]
+mod dtmf_tests {
+    use super::*;
+
+    const KEY_A: &str = "WVNfX19zZWNyZXRfa2V5XzEyMzQ1Njc4OTAxMjM0NQ==";
+
+    async fn session() -> MobileMediaSession {
+        let placeholder: SocketAddr = "198.51.100.1:20000".parse().expect("addr");
+        MobileMediaSession::new(placeholder, AudioCodec::Pcmu)
+            .await
+            .expect("media session")
+    }
+
+    /// The far end's view of our SRTP stream: the same key, one context.
+    fn far_end() -> rtp_engine::srtp::SrtpContext {
+        rtp_engine::srtp::SrtpContext::from_base64(KEY_A).expect("key")
+    }
+
+    /// On an SRTP call a digit is protected like the audio: it opens with
+    /// the key, which a clear 16-byte packet cannot (the relay logged "SRTP
+    /// packet too short" for every one and dropped it).
+    #[tokio::test]
+    async fn a_digit_on_an_srtp_call_is_encrypted() {
+        let s = session().await;
+        s.set_srtp_keys(KEY_A, KEY_A).expect("srtp");
+        let packets = s.dtmf_packets("5").expect("a digit");
+        assert!(!packets.is_empty());
+        let mut far = far_end();
+        for p in &packets {
+            let clear = far.unprotect_rtp(p).expect("opens with the call's key");
+            assert_eq!(clear[1] & 0x7F, 101);
+            assert_eq!(clear[12], 5);
+        }
+    }
+
+    /// The digit continues the audio stream: its SSRC, the sequence after
+    /// the last audio packet, and no jump for the receiver to reject.
+    #[tokio::test]
+    async fn a_digit_continues_the_audio_stream() {
+        let s = session().await;
+        s.tx_seq.store(1000, Ordering::Relaxed);
+        s.tx_ts.store(48_000, Ordering::Relaxed);
+        let packets = s.dtmf_packets("1").expect("a digit");
+        let seqs: Vec<u16> = packets
+            .iter()
+            .map(|p| u16::from_be_bytes([p[2], p[3]]))
+            .collect();
+        assert_eq!(seqs[0], 1000);
+        assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1));
+        assert_eq!(s.tx_seq.load(Ordering::Relaxed), 1000 + seqs.len() as u16);
+        for p in &packets {
+            assert_eq!(u32::from_be_bytes([p[8], p[9], p[10], p[11]]), s.ssrc);
+            assert_eq!(u32::from_be_bytes([p[4], p[5], p[6], p[7]]), 48_000);
+        }
+    }
+
+    /// The digit goes out on the telephone-event type the peer's SDP named.
+    #[tokio::test]
+    async fn a_digit_uses_the_negotiated_payload_type() {
+        let s = session().await;
+        s.set_dtmf_pt_from_sdp(
+            "v=0\r\nm=audio 20000 RTP/AVP 0 96\r\na=rtpmap:0 PCMU/8000\r\n\
+             a=rtpmap:96 telephone-event/8000\r\n",
+        );
+        let packets = s.dtmf_packets("#").expect("a digit");
+        assert!(packets.iter().all(|p| p[1] & 0x7F == 96));
+    }
+
+    #[test]
+    fn the_telephone_event_type_is_read_from_an_sdp() {
+        assert_eq!(
+            parse_telephone_event_pt("a=rtpmap:127 telephone-event/8000\r\n"),
+            Some(127)
+        );
+        assert_eq!(parse_telephone_event_pt("a=rtpmap:0 PCMU/8000\r\n"), None);
     }
 }
