@@ -184,6 +184,23 @@ Rules, refused before any request with `InvalidLink`: the URL must be `https` (n
 
 `CallOffer.move_id` (X-Aria-Move), `hold_return_id` and `hold_return_name` (X-Aria-Hold-Return, X-Aria-Hold-Return-Name) are informational; the core never answers on them.
 
+### Place a call from the app (originate)
+
+Needs aria-push-gateway #32. Register with `DeviceRegistration.originate = true`
+(sent on every registration, including token refreshes). An offer with
+`CallOffer.originate` (`OriginateMarker { id, to }`, from `x_aria_originate`) is
+the PBX asking this device to place a call. `accept_incoming_call` on it
+answers with `a=inactive` and starts no media. Then poll
+`fetch_originate_refer(call_token)` (about every 500 ms, with your own deadline
+of about 15 s). It returns `OriginateRefer { id, to }` once the gateway reports
+`originate_refer` and it equals the offer's marker, and only then may the app
+place an ordinary outgoing call to `to`, once per id. `InvalidState` (unknown
+token or a mismatching refer) and `CallFailed` (call ended with no refer) are
+final; `AuthenticationError`, `NetworkError` and `Timeout` are transient. The
+core does not dedupe ids, refuse emergency numbers or write history: the app
+does.
+
+
 ### Outgoing (via gateway B2BUA)
 
 1. App picks an id with `new_outgoing_call_id()` and calls `make_call_with_id(id, uri, credentials, codecs)`

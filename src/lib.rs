@@ -15,6 +15,7 @@ mod gateway_client;
 mod media;
 #[cfg(test)]
 mod net_tests;
+mod originate;
 mod provision;
 mod registration;
 mod types;
@@ -496,6 +497,9 @@ fn live_calls(
 /// restarting, or briefly between states) and must not drop a live call.
 const UNKNOWN_STATUSES_BEFORE_ENDED: u32 = 3;
 
+/// How many accepted originate calls are remembered for `fetch_originate_refer`.
+const ORIGINATE_CALLS_KEPT: usize = 8;
+
 /// Tracks status answers for one call and says when they mean it is gone:
 /// at once for `ended`, and after [`UNKNOWN_STATUSES_BEFORE_ENDED`]
 /// consecutive `unknown`s.
@@ -557,6 +561,10 @@ pub struct AriaMobileEngine {
     /// [`MAX_LIVE_CALLS`] until the call is in `calls` or the accept failed.
     /// Lock order: `calls`, then `pending_outgoing`, then this.
     accepting: Mutex<HashSet<String>>,
+    /// Originate offers this engine accepted, newest last (at most
+    /// [`ORIGINATE_CALLS_KEPT`]): the marker each carried and the route that
+    /// holds the call, for `fetch_originate_refer`.
+    originate_calls: Mutex<VecDeque<(String, OriginateMarker, Route)>>,
     /// Creation order of calls, for `get_calls`.
     next_seq: AtomicU64,
     /// The PBX-issued gateway token. Shared with the status-poll threads so
@@ -802,6 +810,7 @@ impl AriaMobileEngine {
             pending_incoming: Arc::new(Mutex::new(HashMap::new())),
             pending_outgoing: Arc::new(Mutex::new(OutgoingCalls::default())),
             accepting: Mutex::new(HashSet::new()),
+            originate_calls: Mutex::new(VecDeque::new()),
             next_seq: AtomicU64::new(0),
             auth,
             heartbeat: Arc::default(),
@@ -1021,11 +1030,98 @@ impl AriaMobileEngine {
                 preferred_codecs
             };
 
+            // The PBX asking this device to place a call is not a call to
+            // talk on: answer with inactive media and open no RTP socket.
+            if let Some(marker) = offer.originate.clone() {
+                let sdp_answer = originate::inactive_answer(&offer.sdp_offer);
+                self.remember_originate(&offer.call_token, marker, route.clone());
+                let call_token = offer.call_token.clone();
+                let answered = self
+                    .answer_offer(&token, offer, route, None, sdp_answer)
+                    .await;
+                if matches!(answered, Err(MobileError::InvalidState)) {
+                    self.forget_originate(&call_token);
+                }
+                return answered;
+            }
+
             let (media_session, sdp_answer) =
                 media::create_answer_session(&offer.sdp_offer, &codecs).await?;
 
             self.answer_offer(&token, offer, route, Some(media_session), sdp_answer)
                 .await
+        })
+    }
+
+    fn remember_originate(&self, call_token: &str, marker: OriginateMarker, route: Route) {
+        let mut kept = self
+            .originate_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|(t, _, _)| t != call_token);
+        kept.push_back((call_token.to_string(), marker, route));
+        while kept.len() > ORIGINATE_CALLS_KEPT {
+            kept.pop_front();
+        }
+    }
+
+    fn forget_originate(&self, call_token: &str) {
+        self.originate_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(t, _, _)| t != call_token);
+    }
+
+    /// Read the gateway's status for an originate call once and return the
+    /// target it handed over, if it has.
+    ///
+    /// `None` means not yet: the call is still being set up or the PBX has
+    /// not sent its REFER, so poll again (every ~500 ms, under the app's own
+    /// deadline). `Some` is the only signal to place the call, and only when
+    /// it equals the marker the offer carried; the app also checks it
+    /// against the push, refuses emergency numbers and dials once per id.
+    ///
+    /// Errors: `InvalidState` for a call token that was not accepted here as
+    /// an originate offer, or a refer that differs from the marker (never
+    /// dial); `CallFailed` when the call ended without a refer (stop
+    /// polling); `AuthenticationError` / `NetworkError` / `Timeout` are
+    /// transient or need a new token, and the app may keep polling.
+    pub fn fetch_originate_refer(
+        &self,
+        call_token: String,
+    ) -> Result<Option<OriginateRefer>, MobileError> {
+        let (marker, route) = self
+            .originate_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(t, _, _)| *t == call_token)
+            .map(|(_, m, r)| (m.clone(), r.clone()))
+            .ok_or(MobileError::InvalidState)?;
+        runtime().block_on(async {
+            let (token, generation) = self.auth.snapshot();
+            let status = match self
+                .gateway
+                .get_call_status(&route, &token, &call_token)
+                .await
+            {
+                Err(MobileError::AuthenticationError) => {
+                    report_auth_rejected(&self.auth, &self.events, generation);
+                    return Err(MobileError::AuthenticationError);
+                }
+                other => other?,
+            };
+            match status.originate_refer {
+                Some(refer) if marker.matches(&refer) => Ok(Some(refer)),
+                Some(_) => {
+                    log::warn!("Originate refer for {call_token} differs from its marker; refused");
+                    Err(MobileError::InvalidState)
+                }
+                None if status.status == "ended" => Err(MobileError::CallFailed(
+                    "the call ended before the PBX asked for the number".into(),
+                )),
+                None => Ok(None),
+            }
         })
     }
 
@@ -2531,6 +2627,7 @@ impl AriaMobileEngine {
                                 reason: Some("gateway_lost".into()),
                                 transfer: None,
                                 transfer_code: None,
+                                originate_refer: None,
                             })
                         } else {
                             Err(MobileError::NetworkError)
@@ -4245,6 +4342,7 @@ mod tests {
             move_id: None,
             hold_return_id: None,
             hold_return_name: None,
+            originate: None,
         }
     }
 
@@ -4600,6 +4698,7 @@ mod tests {
             push_token: "push".into(),
             bundle_id: None,
             alert_token: None,
+            originate: false,
             sip: SipCredentials {
                 username: "1001".into(),
                 password: "pw".into(),
@@ -4647,6 +4746,190 @@ mod tests {
                 ("/v1/calls/tok/hangup", Some("Bearer rotated")),
             ]
         );
+    }
+
+    const OID: &str = "0b9c6f4e-1d2a-4c3b-8e5f-6a7b8c9d0e1f";
+
+    fn originate_offer_json(token: &str, to: &str) -> String {
+        format!(
+            r#"{{"call_token":"{token}","caller_uri":"sip:1001@pbx.example.com","caller_name":null,"sdp_offer":"v=0\r\no=- 1 1 IN IP4 203.0.113.9\r\ns=-\r\nc=IN IP4 203.0.113.9\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=inactive\r\n","x_aria_originate":{{"id":"{OID}","to":"{to}"}}}}"#
+        )
+    }
+
+    #[test]
+    fn accepting_an_originate_offer_answers_inactive_and_starts_no_media() {
+        let gw = MockGateway::start(|req| match req.path.as_str() {
+            "/v1/calls/tok-o" => (200, originate_offer_json("tok-o", "5551234567")),
+            p if p.ends_with("/status") => (200, r#"{"status":"active"}"#.into()),
+            _ => (200, "{}".into()),
+        });
+        let (engine, _) = engine(&gw.base_url);
+        let info = engine.accept_incoming_call("tok-o".into(), vec![]).unwrap();
+        assert_eq!(info.codec, None);
+        assert!(!info.encrypted);
+
+        let accept = gw
+            .requests()
+            .into_iter()
+            .find(|r| r.path == "/v1/calls/tok-o/accept")
+            .expect("accept sent");
+        let body: serde_json::Value = serde_json::from_str(&accept.body).unwrap();
+        let sdp = body["sdp_answer"].as_str().unwrap();
+        assert!(sdp.contains("a=inactive"), "{sdp}");
+        assert!(
+            !sdp.contains("a=sendrecv") && !sdp.contains("a=sendonly"),
+            "{sdp}"
+        );
+        assert!(sdp.contains("m=audio"), "{sdp}");
+        // No RTP port was allocated or advertised: nothing is sent or received.
+        assert!(sdp.contains("c=IN IP4 0.0.0.0"), "{sdp}");
+        let guard = engine.calls.lock().unwrap();
+        assert!(guard.values().all(|c| c.media.is_none()));
+    }
+
+    /// A gateway whose status for `ct` answers `statuses` in turn (the last
+    /// repeats).
+    fn status_gateway(offer_to: &'static str, statuses: Vec<String>) -> MockGateway {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        MockGateway::start(move |req| match req.path.as_str() {
+            "/v1/calls/tok-o" => (200, originate_offer_json("tok-o", offer_to)),
+            "/v1/calls/tok-o/status" => {
+                let i = n.fetch_add(1, Ordering::SeqCst);
+                (200, statuses[i.min(statuses.len() - 1)].clone())
+            }
+            _ => (200, "{}".into()),
+        })
+    }
+
+    fn refer_json(status: &str, id: &str, to: &str) -> String {
+        format!(r#"{{"status":"{status}","originate_refer":{{"id":"{id}","to":"{to}"}}}}"#)
+    }
+
+    #[test]
+    fn originate_refer_is_read_from_status_with_the_core_token() {
+        let gw = status_gateway(
+            "+15551234567",
+            vec![
+                r#"{"status":"active"}"#.into(),
+                refer_json("active", OID, "+15551234567"),
+            ],
+        );
+        let (engine, _) = engine(&gw.base_url);
+        engine.accept_incoming_call("tok-o".into(), vec![]).unwrap();
+        // Stop the background poll so only the explicit fetches count.
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .values()
+            .for_each(|c| c.poll_stop.store(true, Ordering::Relaxed));
+        let polls = |gw: &MockGateway| count(gw, "/v1/calls/tok-o/status");
+        let before = polls(&gw);
+
+        assert!(engine
+            .fetch_originate_refer("tok-o".into())
+            .unwrap()
+            .is_none());
+        let refer = engine
+            .fetch_originate_refer("tok-o".into())
+            .unwrap()
+            .expect("refer");
+        assert_eq!(
+            (refer.id.as_str(), refer.to.as_str()),
+            (OID, "+15551234567")
+        );
+        assert!(polls(&gw) >= before + 2);
+        let last = gw
+            .requests()
+            .into_iter()
+            .rev()
+            .find(|r| r.path == "/v1/calls/tok-o/status")
+            .unwrap();
+        assert_eq!(last.authorization.as_deref(), Some("Bearer jwt"));
+    }
+
+    #[test]
+    fn originate_refer_survives_the_pbx_hangup() {
+        let gw = status_gateway(
+            "5551234567",
+            vec![format!(
+                r#"{{"status":"ended","reason":"bye_from_remote","originate_refer":{{"id":"{OID}","to":"5551234567"}}}}"#
+            )],
+        );
+        let (engine, _) = engine(&gw.base_url);
+        engine.accept_incoming_call("tok-o".into(), vec![]).unwrap();
+        assert!(eventually(|| engine.get_calls().is_empty()));
+        let refer = engine.fetch_originate_refer("tok-o".into()).unwrap();
+        assert_eq!(refer.unwrap().to, "5551234567");
+    }
+
+    #[test]
+    fn a_refer_that_differs_from_the_marker_is_refused() {
+        for (id, to) in [
+            ("11111111-1d2a-4c3b-8e5f-6a7b8c9d0e1f", "5551234567"),
+            (OID, "5559999999"),
+        ] {
+            let gw = status_gateway("5551234567", vec![refer_json("active", id, to)]);
+            let (engine, _) = engine(&gw.base_url);
+            engine.accept_incoming_call("tok-o".into(), vec![]).unwrap();
+            let r = engine.fetch_originate_refer("tok-o".into());
+            assert!(
+                matches!(r, Err(MobileError::InvalidState)),
+                "{id} {to}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn originate_refer_needs_an_accepted_originate_call() {
+        let gw = status_gateway("5551234567", vec![refer_json("active", OID, "5551234567")]);
+        let (engine, _) = engine(&gw.base_url);
+        // Never accepted (or not an originate offer): nothing is read.
+        let r = engine.fetch_originate_refer("tok-o".into());
+        assert!(matches!(r, Err(MobileError::InvalidState)), "{r:?}");
+        assert_eq!(count(&gw, "/v1/calls/tok-o/status"), 0);
+    }
+
+    #[test]
+    fn a_call_that_ended_without_a_refer_fails_fast() {
+        let gw = status_gateway(
+            "5551234567",
+            vec![r#"{"status":"ended","reason":"bye_from_remote"}"#.into()],
+        );
+        let (engine, _) = engine(&gw.base_url);
+        engine.accept_incoming_call("tok-o".into(), vec![]).unwrap();
+        assert!(eventually(|| engine.get_calls().is_empty()));
+        let r = engine.fetch_originate_refer("tok-o".into());
+        assert!(matches!(r, Err(MobileError::CallFailed(_))), "{r:?}");
+    }
+
+    #[test]
+    fn originate_is_sent_on_every_registration() {
+        let gw = MockGateway::start(|_| (200, r#"{"device_id":"d1","status":"ok"}"#.into()));
+        let (engine, _) = engine(&gw.base_url);
+        let mut reg = registration();
+        reg.originate = true;
+        engine.register_device(reg).unwrap();
+        engine
+            .update_push_token("d1".into(), "push2".into())
+            .unwrap();
+        engine
+            .update_alert_token("d1".into(), Some("cd34".into()))
+            .unwrap();
+        let mut plain = registration();
+        plain.originate = false;
+        engine.register_device(plain).unwrap();
+
+        let bodies: Vec<serde_json::Value> = gw
+            .requests()
+            .iter()
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(bodies[0]["originate"], true);
+        assert_eq!(bodies[1]["originate"], true, "push-token refresh");
+        assert_eq!(bodies[2]["originate"], true, "alert-token refresh");
+        assert_eq!(bodies[3]["originate"], false);
     }
 
     #[test]

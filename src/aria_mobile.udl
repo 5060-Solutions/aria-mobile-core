@@ -101,6 +101,10 @@ dictionary DeviceRegistration {
     /// token in `push_token`. The gateway sends text-message alerts only to
     /// devices that registered one. Android's FCM `push_token` serves both.
     string? alert_token = null;
+    /// True when this build places a call itself at the PBX's request
+    /// (`fetch_originate_refer`). Sent as `originate` on every registration,
+    /// including a push-token or alert-token refresh; false by default.
+    boolean originate = false;
     SipCredentials sip;
 };
 
@@ -122,6 +126,24 @@ dictionary CallOffer {
     string? hold_return_id;
     /// The INVITE's X-Aria-Hold-Return-Name value: who is back.
     string? hold_return_name;
+    /// Set when the PBX asks this device to place a call (click to call).
+    /// Accepting the offer then answers with inactive media and starts none.
+    /// Never dial from this alone: wait for `fetch_originate_refer`.
+    OriginateMarker? originate;
+};
+
+/// The request in a push or call offer: what the gateway will confirm.
+dictionary OriginateMarker {
+    /// A UUID; place at most one call per id.
+    string id;
+    /// An optional "+" and 1 to 32 digits.
+    string to;
+};
+
+/// The gateway's confirmation that the PBX asked for this call (`originate_refer`).
+dictionary OriginateRefer {
+    string id;
+    string to;
 };
 
 /// Current call state.
@@ -330,6 +352,17 @@ interface AriaMobileEngine {
     void update_alert_token(string device_id, string? alert_token);
 
     // ── Incoming Call Handling (via push gateway) ───────────────────
+
+    /// For a call token accepted as an originate offer: read the gateway's
+    /// call status once and return the target the PBX asked for, or null if
+    /// it has not yet. Poll every ~500 ms under your own deadline (~15 s).
+    /// Authentication stays in the core. Throws `InvalidState` for a token
+    /// that is not an accepted originate offer or a refer that differs from
+    /// the offer's marker (never dial), and `CallFailed` when the call ended
+    /// with no refer (stop polling). `AuthenticationError`, `NetworkError`
+    /// and `Timeout` are transient.
+    [Throws=MobileError]
+    OriginateRefer? fetch_originate_refer(string call_token);
 
     /// Process a push notification payload and retrieve the call offer.
     [Throws=MobileError]
