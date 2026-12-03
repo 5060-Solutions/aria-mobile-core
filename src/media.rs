@@ -102,7 +102,13 @@ pub struct MobileMediaSession {
     /// The WAV recorder for this call, if it is being recorded. Fed by both
     /// RTP threads; see [`CallRecorder`].
     recorder: RecorderSlot,
+    /// The recording consent tone, while one is on. Mixed into every frame
+    /// the TX loop sends, so the far end hears it and the recording holds
+    /// it; see [`ConsentTone`].
+    consent_tone: ConsentToneSlot,
 }
+
+type ConsentToneSlot = Arc<Mutex<Option<ConsentTone>>>;
 
 type RecorderSlot = Arc<Mutex<Option<Arc<CallRecorder>>>>;
 
@@ -333,6 +339,7 @@ impl MobileMediaSession {
             remote_srtp_key: Arc::new(Mutex::new(None)),
             conference: Arc::new(Mutex::new(None)),
             recorder: Arc::new(Mutex::new(None)),
+            consent_tone: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -632,6 +639,7 @@ impl MobileMediaSession {
             let srtp_out = self.srtp_out.clone();
             let conference_tx = self.conference.clone();
             let recorder_tx = self.recorder.clone();
+            let consent_tone_tx = self.consent_tone.clone();
 
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -720,6 +728,21 @@ impl MobileMediaSession {
                                 None => mic,
                             }
                         };
+
+                        // The consent tone goes on top of whatever is sent
+                        // (silence when muted or held), before the recording
+                        // takes the frame, so the recording holds it too.
+                        let mut pcm = pcm;
+                        {
+                            let mut slot = consent_tone_tx
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some(tone) = slot.as_mut() {
+                                if tone.mix(&mut pcm, sample_rate) {
+                                    *slot = None;
+                                }
+                            }
+                        }
 
                         // The TX loop is the recording's clock: each frame
                         // sent is written, mixed with what the far end said.
@@ -822,6 +845,16 @@ impl MobileMediaSession {
             .recorder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = recorder;
+    }
+
+    /// Start the recording consent tone from the next frame, or with `None`
+    /// stop it. `Some(0)` plays it once; `Some(n)` plays it now and again
+    /// every `n` seconds until it is stopped.
+    pub fn set_consent_tone(&self, repeat_secs: Option<u32>) {
+        *self
+            .consent_tone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = repeat_secs.map(ConsentTone::new);
     }
 
     /// Leave the local conference, if in one. From the next frame this
@@ -1203,6 +1236,68 @@ struct RecorderState {
     /// Far-end audio waiting for the next frame.
     rx: std::collections::VecDeque<i16>,
     failed: bool,
+}
+
+/// The recording consent tone: a short beep that tells the far end the call
+/// is being recorded. Same sound as the desktop's (aria #124): 1400 Hz,
+/// 200 ms, about -15 dBFS, with a 10 ms fade at each end so it does not click.
+///
+/// Generated per frame by the TX loop at whatever rate the call runs at. It
+/// is mixed into the audio that is sent and recorded, not played locally.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsentTone {
+    /// Seconds between beeps; 0 plays one.
+    repeat_secs: u32,
+    /// Samples since the first beep began.
+    position: u64,
+}
+
+/// Tone frequency, duration and level.
+pub const CONSENT_TONE_HZ: f64 = 1400.0;
+pub const CONSENT_TONE_MS: u64 = 200;
+const CONSENT_TONE_FADE_MS: u64 = 10;
+/// -15 dBFS of full scale.
+const CONSENT_TONE_PEAK: f64 = 5827.0;
+/// The shortest repeat accepted, so a bad value cannot make a buzz.
+pub const CONSENT_TONE_MIN_REPEAT_SECS: u32 = 5;
+
+impl ConsentTone {
+    /// A tone that starts at the next frame. `repeat_secs` of 0 plays once;
+    /// anything else is repeated that often, but not faster than
+    /// [`CONSENT_TONE_MIN_REPEAT_SECS`].
+    pub fn new(repeat_secs: u32) -> Self {
+        Self {
+            repeat_secs: if repeat_secs == 0 {
+                0
+            } else {
+                repeat_secs.max(CONSENT_TONE_MIN_REPEAT_SECS)
+            },
+            position: 0,
+        }
+    }
+
+    /// Add the tone to `frame` (mono PCM at `sample_rate`) and move on.
+    /// Returns true once a single tone has finished and the state can go.
+    pub fn mix(&mut self, frame: &mut [i16], sample_rate: u32) -> bool {
+        let rate = u64::from(sample_rate.max(1));
+        let burst = rate * CONSENT_TONE_MS / 1000;
+        let fade = (rate * CONSENT_TONE_FADE_MS / 1000).max(1);
+        let period = (self.repeat_secs != 0).then(|| u64::from(self.repeat_secs) * rate);
+        for sample in frame.iter_mut() {
+            let at = period.map_or(self.position, |p| self.position % p);
+            if at < burst {
+                let fade_in = (at as f64 / fade as f64).min(1.0);
+                let fade_out = ((burst - at) as f64 / fade as f64).min(1.0);
+                let angle = 2.0 * std::f64::consts::PI * CONSENT_TONE_HZ * at as f64 / rate as f64;
+                let tone = (angle.sin() * CONSENT_TONE_PEAK * fade_in.min(fade_out)) as i32;
+                *sample = (i32::from(*sample) + tone)
+                    .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                    as i16;
+            }
+            self.position += 1;
+        }
+        period.is_none() && self.position >= burst
+    }
 }
 
 /// Records one call to a WAV file: 16-bit PCM mono at the codec's rate.
@@ -2928,6 +3023,158 @@ pub(crate) mod recording_tests {
         assert!(samples.len() >= 160 * 10, "{} samples", samples.len());
         let levels = frame_levels(&samples, 160);
         assert!(levels.iter().any(|&l| near(l, 3000)), "{levels:?}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn tone_energy(frame: &[i16]) -> f64 {
+        frame
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / frame.len().max(1) as f64
+    }
+
+    #[test]
+    fn a_single_consent_tone_is_one_burst_of_the_right_length_and_level() {
+        let mut tone = ConsentTone::new(0);
+        let mut frames = Vec::new();
+        let mut finished_at = None;
+        for n in 0..50 {
+            let mut frame = vec![0i16; 160];
+            if tone.mix(&mut frame, 8000) && finished_at.is_none() {
+                finished_at = Some(n);
+            }
+            frames.push(frame);
+        }
+        // 200 ms at 8 kHz is 1600 samples: ten 20 ms frames, then silence.
+        assert_eq!(finished_at, Some(9));
+        let loud: Vec<usize> = frames
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.iter().any(|&s| s != 0))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(loud, (0..10).collect::<Vec<_>>());
+        let peak = frames
+            .iter()
+            .flatten()
+            .map(|&s| i32::from(s).abs())
+            .max()
+            .unwrap();
+        assert!((5000..=5900).contains(&peak), "peak {peak}");
+        // It fades in and out: the first and last samples are near zero.
+        assert!(frames[0][0].abs() < 100);
+        assert!(frames[9][159].abs() < 400);
+    }
+
+    #[test]
+    fn a_repeating_consent_tone_comes_back_every_period_and_never_finishes() {
+        let mut tone = ConsentTone::new(5);
+        let mut loud_seconds = Vec::new();
+        for n in 0..(50 * 16) {
+            let mut frame = vec![0i16; 160];
+            assert!(!tone.mix(&mut frame, 8000), "a repeating tone finished");
+            if tone_energy(&frame) > 0.0 {
+                loud_seconds.push((n * 20) / 1000);
+            }
+        }
+        loud_seconds.dedup();
+        assert_eq!(loud_seconds, [0, 5, 10, 15]);
+    }
+
+    #[test]
+    fn a_repeat_faster_than_the_floor_is_raised_to_it() {
+        assert_eq!(
+            ConsentTone::new(1),
+            ConsentTone::new(CONSENT_TONE_MIN_REPEAT_SECS)
+        );
+        assert_eq!(
+            ConsentTone::new(0),
+            ConsentTone {
+                repeat_secs: 0,
+                position: 0
+            }
+        );
+    }
+
+    #[test]
+    fn the_consent_tone_adds_to_audio_and_clamps() {
+        let mut tone = ConsentTone::new(0);
+        let mut loud = vec![i16::MAX; 160];
+        tone.mix(&mut loud, 8000);
+        assert!(loud.iter().all(|&s| s > 20_000), "the sum wrapped");
+        let mut quiet = vec![1000i16; 160];
+        ConsentTone::new(0).mix(&mut quiet, 8000);
+        assert!(quiet.iter().any(|&s| s > 1500) && quiet.iter().any(|&s| s < 500));
+    }
+
+    #[test]
+    fn the_consent_tone_follows_the_codec_rate() {
+        // 48 kHz (Opus): the same 200 ms, so 9600 samples.
+        let mut tone = ConsentTone::new(0);
+        let mut done_after = 0;
+        for n in 0..20 {
+            let mut frame = vec![0i16; 960];
+            if tone.mix(&mut frame, 48000) {
+                done_after = n + 1;
+                break;
+            }
+        }
+        assert_eq!(done_after, 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_session_sends_and_records_the_consent_tone_even_when_muted() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let session = MobileMediaSession::new(peer.local_addr().unwrap(), AudioCodec::Pcmu)
+            .await
+            .unwrap();
+        let path = temp_wav("tone");
+        let rec = Arc::new(CallRecorder::create(&path, session.sample_rate()).unwrap());
+        session.set_recorder(Some(Arc::clone(&rec)));
+        session.set_mute(true);
+        session.set_consent_tone(Some(0));
+        session.start_with_bridge(Arc::new(Mic));
+        let to: SocketAddr = format!("127.0.0.1:{}", session.local_port())
+            .parse()
+            .unwrap();
+        // Keep the far end sending so the TX loop has a remote, and read what
+        // the session sends back.
+        let mut sent = Vec::new();
+        let mut buf = [0u8; 2048];
+        for seq in 0..40u16 {
+            peer.send_to(&pcmu_packet(seq, 0), to).await.unwrap();
+            while let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(5), peer.recv_from(&mut buf)).await
+            {
+                if n > 12 {
+                    let mut dec =
+                        rtp_engine::codec::create_decoder(rtp_engine::CodecType::Pcmu).unwrap();
+                    let mut out = vec![0i16; 160];
+                    dec.decode(&buf[12..n], &mut out);
+                    sent.push(out);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        session.set_recorder(None);
+        session.stop();
+        rec.finish().unwrap();
+
+        // Muted, so the microphone is silence: whatever is loud is the tone.
+        assert!(
+            sent.iter().filter(|f| tone_energy(f) > 1.0e6).count() >= 3,
+            "the far end heard no tone"
+        );
+        assert!(
+            sent.iter().rev().take(5).all(|f| tone_energy(f) < 1.0e4),
+            "the single tone did not stop"
+        );
+        let (_, samples) = read_wav(&path);
+        assert!(
+            samples.iter().any(|&s| s.abs() > 3000),
+            "the recording has no tone"
+        );
         let _ = std::fs::remove_file(path);
     }
 

@@ -507,6 +507,16 @@ interface AriaMobileEngine {
     [Throws=MobileError]
     void start_recording(string call_id, string path);
 
+    /// `start_recording`, and play the recording consent tone so the far end
+    /// knows the call is recorded: 1400 Hz, 200 ms, about -15 dBFS, mixed into
+    /// the audio that is sent (so it is in the recording too, and plays
+    /// through mute and hold). `repeat_secs` of 0 plays it once when the
+    /// recording starts; any other value repeats it that often (at least 5)
+    /// until `stop_recording` or the call ends. Not played on the local
+    /// speaker. A tone only plays on a call that has media.
+    [Throws=MobileError]
+    void start_recording_with_consent_tone(string call_id, string path, u32 repeat_secs);
+
     /// Stop recording a call and finish the WAV file. Returns its path.
     /// Reports the call with `recording` false. Throws `InvalidState` when
     /// the call is not being recorded, and `MediaError` when the file could

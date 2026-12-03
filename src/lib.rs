@@ -2275,6 +2275,31 @@ impl AriaMobileEngine {
     /// mixed with what is sent to it (the microphone and, in a conference,
     /// the other far end). Reports the call with `recording` true.
     pub fn start_recording(&self, call_id: String, path: String) -> Result<(), MobileError> {
+        self.start_recording_inner(call_id, path, None)
+    }
+
+    /// `start_recording`, and play the recording consent tone: a short beep
+    /// the far end hears (and the recording holds) when the recording starts,
+    /// so they know the call is recorded. `repeat_secs` of 0 plays it once;
+    /// any other value repeats it that often (at least 5 s) until
+    /// `stop_recording` or the call ends. The beep is part of the audio that
+    /// is sent, so it plays through mute and hold; it is not played on the
+    /// local speaker.
+    pub fn start_recording_with_consent_tone(
+        &self,
+        call_id: String,
+        path: String,
+        repeat_secs: u32,
+    ) -> Result<(), MobileError> {
+        self.start_recording_inner(call_id, path, Some(repeat_secs))
+    }
+
+    fn start_recording_inner(
+        &self,
+        call_id: String,
+        path: String,
+        consent_tone: Option<u32>,
+    ) -> Result<(), MobileError> {
         let mut calls = self
             .calls
             .lock()
@@ -2294,6 +2319,9 @@ impl AriaMobileEngine {
         let recorder = Arc::new(recorder);
         if let Some(media) = &call.media {
             media.set_recorder(Some(Arc::clone(&recorder)));
+            if consent_tone.is_some() {
+                media.set_consent_tone(consent_tone);
+            }
         }
         call.recorder = Some(recorder);
         call.info.recording = true;
@@ -2312,6 +2340,7 @@ impl AriaMobileEngine {
         let recorder = call.recorder.take().ok_or(MobileError::InvalidState)?;
         if let Some(media) = &call.media {
             media.set_recorder(None);
+            media.set_consent_tone(None);
         }
         call.info.recording = false;
         call.events.emit(&self.events, call.info.clone());
@@ -6657,6 +6686,31 @@ mod tests {
         );
         let (rate, _) = read_wav(&path);
         assert_eq!(rate, 8000);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn recording_with_a_consent_tone_reports_and_stops_like_a_recording() {
+        let (engine, recorder) = engine(NO_GATEWAY);
+        insert_call(&engine, "c1", "tok-1");
+        let path = temp_wav("tone-engine");
+        engine
+            .start_recording_with_consent_tone("c1".into(), path.clone(), 30)
+            .unwrap();
+        assert!(engine.is_recording("c1".into()));
+        assert!(matches!(
+            engine.start_recording_with_consent_tone("c1".into(), path.clone(), 0),
+            Err(MobileError::InvalidState)
+        ));
+        assert_eq!(engine.stop_recording("c1".into()).unwrap(), path);
+        assert_eq!(
+            recording_flags(&recorder, "c1"),
+            [(CallState::Connected, true), (CallState::Connected, false)]
+        );
+        assert!(matches!(
+            engine.start_recording_with_consent_tone("nope".into(), path.clone(), 0),
+            Err(MobileError::InvalidState)
+        ));
         let _ = std::fs::remove_file(path);
     }
 
