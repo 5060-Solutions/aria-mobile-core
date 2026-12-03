@@ -162,6 +162,7 @@ struct RegisterDeviceRequest {
     push_token: String,
     bundle_id: Option<String>,
     alert_token: Option<String>,
+    originate: bool,
     sip_username: String,
     sip_password: String,
     sip_domain: String,
@@ -194,6 +195,19 @@ struct GatewayCallOffer {
     /// The INVITE's `X-Aria-Hold-Return-Name` header.
     #[serde(default)]
     x_aria_hold_return_name: Option<String>,
+    /// The INVITE's `X-Aria-Originate` marker: the PBX asks the app to
+    /// place a call.
+    #[serde(default)]
+    x_aria_originate: Option<OriginateMarker>,
+}
+
+/// Whether the offer carried an originate marker that is not well formed.
+/// `offer_from` drops such a marker, so the offer would look like an
+/// ordinary call; the caller of `get_call_offer` must refuse it instead.
+fn has_malformed_originate(body: &GatewayCallOffer) -> bool {
+    body.x_aria_originate
+        .as_ref()
+        .is_some_and(|m| !m.is_well_formed())
 }
 
 fn offer_from(body: GatewayCallOffer) -> CallOffer {
@@ -208,6 +222,13 @@ fn offer_from(body: GatewayCallOffer) -> CallOffer {
             .x_aria_hold_return_name
             .map(|n| provision::clean_text(&n, 64))
             .filter(|n| !n.is_empty()),
+        originate: body.x_aria_originate.filter(|m| {
+            let ok = m.is_well_formed();
+            if !ok {
+                log::warn!("Ignoring a malformed originate marker on the call offer");
+            }
+            ok
+        }),
     }
 }
 
@@ -681,6 +702,7 @@ impl GatewayClient {
             push_token: registration.push_token.clone(),
             bundle_id: registration.bundle_id.clone(),
             alert_token: registration.alert_token.clone(),
+            originate: registration.originate,
             sip_username: registration.sip.username.clone(),
             sip_password: registration.sip.password.clone(),
             sip_domain: registration.sip.domain.clone(),
@@ -817,12 +839,14 @@ impl GatewayClient {
     }
 
     /// Get the call offer for a pending incoming call, together with the
-    /// route of the gateway instance that holds it.
+    /// route of the gateway instance that holds it. The flag is set when the
+    /// offer carried an originate marker that was malformed (and so dropped
+    /// from the `CallOffer`): such an offer must not be answered as a call.
     pub async fn get_call_offer(
         &self,
         token: &str,
         call_token: &str,
-    ) -> Result<(CallOffer, Route), MobileError> {
+    ) -> Result<(CallOffer, Route, bool), MobileError> {
         let path = format!("/v1/calls/{call_token}");
         // The instance holding the registration offered the call, so it is
         // asked first. A GET is safe to repeat, so a 404 (or a connect
@@ -860,7 +884,8 @@ impl GatewayClient {
         }
 
         let body: GatewayCallOffer = read_json_capped(resp).await?;
-        Ok((offer_from(body), route))
+        let malformed = has_malformed_originate(&body);
+        Ok((offer_from(body), route, malformed))
     }
 
     /// Accept an incoming call by sending the SDP answer.
@@ -1266,6 +1291,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(without.x_aria_move, None);
+    }
+
+    const ORIGINATE_ID: &str = "0b9c6f4e-1d2a-4c3b-8e5f-6a7b8c9d0e1f";
+
+    #[test]
+    fn call_offer_carries_the_originate_marker() {
+        // The exact shape of aria-push-gateway #32.
+        let body: GatewayCallOffer = serde_json::from_str(&format!(
+            r#"{{"call_token":"t","caller_uri":"u","sdp_offer":"v=0","x_aria_originate":{{"id":"{ORIGINATE_ID}","to":"+15551234567"}}}}"#
+        ))
+        .unwrap();
+        let offer = offer_from(body);
+        let marker = offer.originate.expect("marker");
+        assert_eq!(marker.id, ORIGINATE_ID);
+        assert_eq!(marker.to, "+15551234567");
+
+        let plain: GatewayCallOffer =
+            serde_json::from_str(r#"{"call_token":"t","caller_uri":"u","sdp_offer":"v=0"}"#)
+                .unwrap();
+        assert!(offer_from(plain).originate.is_none());
+    }
+
+    #[test]
+    fn a_malformed_originate_marker_is_dropped() {
+        for (id, to) in [
+            ("not-a-uuid", "5551234567"),
+            (ORIGINATE_ID, "555 1234"),
+            (ORIGINATE_ID, "sip:evil@host"),
+            (ORIGINATE_ID, ""),
+            (ORIGINATE_ID, "123456789012345678901234567890123"),
+            (ORIGINATE_ID, "++1"),
+        ] {
+            let body: GatewayCallOffer = serde_json::from_str(&format!(
+                r#"{{"call_token":"t","caller_uri":"u","sdp_offer":"v=0","x_aria_originate":{{"id":"{id}","to":"{to}"}}}}"#
+            ))
+            .unwrap();
+            assert!(offer_from(body).originate.is_none(), "{id} {to}");
+        }
+    }
+
+    #[test]
+    fn status_carries_originate_refer_on_active_and_ended() {
+        let active: CallStatusResponse = serde_json::from_str(&format!(
+            r#"{{"status":"active","originate_refer":{{"id":"{ORIGINATE_ID}","to":"5551234567"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(active.originate_refer.unwrap().to, "5551234567");
+        let ended: CallStatusResponse = serde_json::from_str(&format!(
+            r#"{{"status":"ended","reason":"bye_from_remote","ended_at":"2026-12-03T10:00:00Z","originate_refer":{{"id":"{ORIGINATE_ID}","to":"+15551234567"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(ended.originate_refer.unwrap().id, ORIGINATE_ID);
+        let none: CallStatusResponse = serde_json::from_str(r#"{"status":"active"}"#).unwrap();
+        assert!(none.originate_refer.is_none());
     }
 
     #[test]

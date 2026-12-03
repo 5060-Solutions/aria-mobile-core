@@ -28,6 +28,12 @@ pub struct DeviceRegistration {
     pub bundle_id: Option<String>,
     /// iOS only: the regular APNs device token (hex), for text-message alerts.
     pub alert_token: Option<String>,
+    /// This build places a call itself when the PBX asks (click to call from
+    /// another device). Sent as `originate` on every registration, including
+    /// a push-token or alert-token refresh; the gateway then marks the device
+    /// so the PBX may send it an originate request. Apps that handle the
+    /// request set this to true.
+    pub originate: bool,
     pub sip: SipCredentials,
 }
 
@@ -52,6 +58,52 @@ pub struct CallOffer {
     pub hold_return_id: Option<String>,
     /// The `X-Aria-Hold-Return-Name` value: who is back.
     pub hold_return_name: Option<String>,
+    /// Set when this INVITE is the PBX asking the app to place a call
+    /// (`x_aria_originate`). Accepting such an offer answers with inactive
+    /// media. The marker alone never authorizes a dial: only
+    /// `fetch_originate_refer` does.
+    pub originate: Option<OriginateMarker>,
+}
+
+/// The PBX's originate request as the offer (and push) carry it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct OriginateMarker {
+    /// The request's id (a lowercase UUID); the app dials at most once per id.
+    pub id: String,
+    /// The number to call: an optional `+` and 1 to 32 digits.
+    pub to: String,
+}
+
+/// The target the gateway handed to the app after the PBX's REFER
+/// (`originate_refer` in the call status). This, and only this, tells the
+/// app to place the call.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct OriginateRefer {
+    pub id: String,
+    pub to: String,
+}
+
+impl OriginateMarker {
+    /// Whether `id` is a hyphenated UUID and `to` an optional `+` and 1 to
+    /// 32 ASCII digits, the gateway's own rule. Anything else is not acted on.
+    pub(crate) fn is_well_formed(&self) -> bool {
+        fn uuid(s: &str) -> bool {
+            s.len() == 36
+                && s.bytes().enumerate().all(|(i, b)| match i {
+                    8 | 13 | 18 | 23 => b == b'-',
+                    _ => b.is_ascii_hexdigit(),
+                })
+        }
+        let digits = self.to.strip_prefix('+').unwrap_or(&self.to);
+        uuid(&self.id)
+            && (1..=32).contains(&digits.len())
+            && digits.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    /// Whether a status `originate_refer` is this request.
+    pub(crate) fn matches(&self, refer: &OriginateRefer) -> bool {
+        self.id.eq_ignore_ascii_case(&refer.id) && self.to == refer.to
+    }
 }
 
 /// Current call state.
@@ -221,6 +273,10 @@ pub struct CallStatusResponse {
     /// The SIP status of a failed transfer.
     #[serde(default)]
     pub transfer_code: Option<u16>,
+    /// The call the PBX asked the app to place, once its REFER was accepted.
+    /// On `active`, and kept on `ended` for a while.
+    #[serde(default)]
+    pub originate_refer: Option<OriginateRefer>,
 }
 
 /// Errors from the mobile engine.
