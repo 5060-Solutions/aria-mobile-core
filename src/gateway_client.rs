@@ -201,6 +201,15 @@ struct GatewayCallOffer {
     x_aria_originate: Option<OriginateMarker>,
 }
 
+/// Whether the offer carried an originate marker that is not well formed.
+/// `offer_from` drops such a marker, so the offer would look like an
+/// ordinary call; the caller of `get_call_offer` must refuse it instead.
+fn has_malformed_originate(body: &GatewayCallOffer) -> bool {
+    body.x_aria_originate
+        .as_ref()
+        .is_some_and(|m| !m.is_well_formed())
+}
+
 fn offer_from(body: GatewayCallOffer) -> CallOffer {
     CallOffer {
         call_token: body.call_token,
@@ -830,12 +839,14 @@ impl GatewayClient {
     }
 
     /// Get the call offer for a pending incoming call, together with the
-    /// route of the gateway instance that holds it.
+    /// route of the gateway instance that holds it. The flag is set when the
+    /// offer carried an originate marker that was malformed (and so dropped
+    /// from the `CallOffer`): such an offer must not be answered as a call.
     pub async fn get_call_offer(
         &self,
         token: &str,
         call_token: &str,
-    ) -> Result<(CallOffer, Route), MobileError> {
+    ) -> Result<(CallOffer, Route, bool), MobileError> {
         let path = format!("/v1/calls/{call_token}");
         // The instance holding the registration offered the call, so it is
         // asked first. A GET is safe to repeat, so a 404 (or a connect
@@ -873,7 +884,8 @@ impl GatewayClient {
         }
 
         let body: GatewayCallOffer = read_json_capped(resp).await?;
-        Ok((offer_from(body), route))
+        let malformed = has_malformed_originate(&body);
+        Ok((offer_from(body), route, malformed))
     }
 
     /// Accept an incoming call by sending the SDP answer.

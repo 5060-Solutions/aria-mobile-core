@@ -987,7 +987,7 @@ impl AriaMobileEngine {
         let rt = runtime();
         rt.block_on(async {
             let token = self.auth.token()?;
-            let (offer, route) = self
+            let (offer, route, _) = self
                 .gateway
                 .get_call_offer(&token, &payload.call_token)
                 .await?;
@@ -1018,7 +1018,15 @@ impl AriaMobileEngine {
             // Get the call offer to know what codecs the remote supports. The
             // instance that returns it holds the call, so the accept, the
             // status poll and everything after go there.
-            let (offer, route) = self.gateway.get_call_offer(&token, &call_token).await?;
+            let (offer, route, malformed_originate) =
+                self.gateway.get_call_offer(&token, &call_token).await?;
+
+            // An originate marker that was present but unusable: never
+            // answer it as an ordinary call with real media.
+            if malformed_originate {
+                log::warn!("Refusing to accept {call_token}: malformed originate marker");
+                return Err(MobileError::InvalidState);
+            }
 
             // Start local media and generate SDP answer
             let codecs = if preferred_codecs.is_empty() {
@@ -1126,6 +1134,12 @@ impl AriaMobileEngine {
     }
 
     /// Count an accept of `call_token` against [`MAX_LIVE_CALLS`].
+    ///
+    /// An originate offer is not known to be one yet (the reservation is
+    /// taken before the offer is fetched), so it counts like any other
+    /// accept; exempting it would mean releasing a slot after the fetch,
+    /// racing other accepts. It never holds another call (see
+    /// `answer_offer`).
     ///
     /// Refuses (`InvalidState`) when two calls are already live, and an
     /// accept of a call that is already being accepted or is connected.
@@ -1279,8 +1293,12 @@ impl AriaMobileEngine {
             // offer was already reported ended (the caller hung up as it
             // was answered). Any other connected call is put on hold, and
             // reported, first.
+            // An originate leg carries no media and never takes the speaker
+            // or microphone, so it must not hold the user's live calls.
             let connected = events.emit_after(&self.events, info.clone(), || {
-                hold_others(&mut calls, &call_id, &self.events);
+                if offer.originate.is_none() {
+                    hold_others(&mut calls, &call_id, &self.events);
+                }
             });
             if connected {
                 // Started only now that the other calls are held, so two
@@ -4785,6 +4803,50 @@ mod tests {
         assert!(sdp.contains("c=IN IP4 0.0.0.0"), "{sdp}");
         let guard = engine.calls.lock().unwrap();
         assert!(guard.values().all(|c| c.media.is_none()));
+    }
+
+    #[test]
+    fn accepting_an_originate_offer_leaves_a_connected_call_unheld() {
+        let gw = MockGateway::start(|req| match req.path.as_str() {
+            "/v1/calls/tok-o" => (200, originate_offer_json("tok-o", "5551234567")),
+            p if p.ends_with("/status") => (200, r#"{"status":"active"}"#.into()),
+            _ => (200, "{}".into()),
+        });
+        let (engine, recorder) = engine(&gw.base_url);
+        insert_call(&engine, "c1", "tok-1");
+
+        engine.accept_incoming_call("tok-o".into(), vec![]).unwrap();
+
+        let calls = engine.calls.lock().unwrap();
+        assert!(!calls["c1"].info.on_hold);
+        assert_eq!(calls["c1"].info.state, CallState::Connected);
+        drop(calls);
+        assert!(
+            holds(&recorder)
+                .iter()
+                .all(|(id, _, held)| id != "c1" && !held),
+            "{:?}",
+            holds(&recorder)
+        );
+    }
+
+    #[test]
+    fn an_originate_offer_with_a_malformed_marker_is_refused() {
+        let gw = MockGateway::start(|req| match req.path.as_str() {
+            "/v1/calls/tok-o" => (200, originate_offer_json("tok-o", "not-a-number")),
+            _ => (200, "{}".into()),
+        });
+        let (engine, _) = engine(&gw.base_url);
+        assert!(matches!(
+            engine.accept_incoming_call("tok-o".into(), vec![]),
+            Err(MobileError::InvalidState)
+        ));
+        assert!(gw
+            .requests()
+            .iter()
+            .all(|r| r.path != "/v1/calls/tok-o/accept"));
+        assert!(engine.calls.lock().unwrap().is_empty());
+        assert!(engine.accepting.lock().unwrap().is_empty());
     }
 
     /// A gateway whose status for `ct` answers `statuses` in turn (the last

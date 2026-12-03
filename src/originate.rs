@@ -2,24 +2,25 @@
 
 /// An SDP answer that accepts the PBX's inactive INVITE and exchanges no
 /// media: `a=inactive`, a null connection address and no RTP socket. The
-/// audio line keeps the offer's transport profile and first payload type, so
-/// the answer matches the offer's shape.
+/// audio line is always plain `RTP/AVP` (no crypto is negotiated for a leg
+/// that carries no media, so a `RTP/SAVP` offer is not echoed) and keeps the
+/// offer's first payload type.
 pub(crate) fn inactive_answer(offer_sdp: &str) -> String {
-    let (proto, payload) = offer_sdp
+    let payload = offer_sdp
         .lines()
         .find_map(|l| {
             let mut parts = l.trim().strip_prefix("m=audio ")?.split_whitespace();
-            let _port = parts.next()?;
-            Some((parts.next()?.to_string(), parts.next()?.to_string()))
+            let (_port, _proto) = (parts.next()?, parts.next()?);
+            Some(parts.next()?.to_string())
         })
-        .unwrap_or_else(|| ("RTP/AVP".into(), "0".into()));
+        .unwrap_or_else(|| "0".into());
     let rtpmap = offer_sdp.lines().map(str::trim).find(|l| {
         l.strip_prefix("a=rtpmap:")
             .and_then(|r| r.split_whitespace().next())
             == Some(payload.as_str())
     });
     let mut sdp = format!(
-        "v=0\r\no=aria 0 0 IN IP4 0.0.0.0\r\ns=-\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\nm=audio 9 {proto} {payload}\r\n"
+        "v=0\r\no=aria 0 0 IN IP4 0.0.0.0\r\ns=-\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\nm=audio 9 RTP/AVP {payload}\r\n"
     );
     if let Some(map) = rtpmap {
         sdp.push_str(map);
@@ -42,6 +43,14 @@ mod tests {
         assert!(sdp.contains("c=IN IP4 0.0.0.0\r\n"), "{sdp}");
         assert!(sdp.ends_with("a=inactive\r\n"), "{sdp}");
         assert!(!sdp.contains("203.0.113.9"));
+    }
+
+    #[test]
+    fn a_secure_profile_is_answered_as_plain_rtp() {
+        let offer = "v=0\r\nc=IN IP4 203.0.113.9\r\nm=audio 40000 RTP/SAVP 0\r\na=rtpmap:0 PCMU/8000\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:abc\r\n";
+        let sdp = inactive_answer(offer);
+        assert!(sdp.contains("m=audio 9 RTP/AVP 0\r\n"), "{sdp}");
+        assert!(!sdp.contains("SAVP") && !sdp.contains("crypto"), "{sdp}");
     }
 
     #[test]
