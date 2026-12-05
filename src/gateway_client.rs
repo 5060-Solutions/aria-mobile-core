@@ -425,6 +425,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 impl GatewayClient {
     pub fn new(base_url: String) -> Self {
         let http = reqwest::Client::builder()
+            .use_preconfigured_tls(crate::tls::client_config())
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -443,6 +444,7 @@ impl GatewayClient {
     /// the certificate against the original hostname (SNI + cert SANs).
     fn build_pinned_client(domain: &str, addr: std::net::SocketAddr) -> reqwest::Client {
         reqwest::Client::builder()
+            .use_preconfigured_tls(crate::tls::client_config())
             .timeout(REQUEST_TIMEOUT)
             // Never follow a redirect: a 307/308 would re-send the body,
             // SIP password included, to wherever it points, cleartext
