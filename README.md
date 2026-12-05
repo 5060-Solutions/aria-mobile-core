@@ -47,10 +47,24 @@ cargo build
 
 ### For iOS
 
+Prerequisites:
+
 ```bash
-./build-ios.sh   # in aria-ios/
-# Produces XCFramework with aarch64-apple-ios + simulator targets
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim \
+    aarch64-apple-watchos aarch64-apple-watchos-sim
 ```
+
+```bash
+./build-ios.sh [debug|release]
+# Produces AriaMobileCore.xcframework in ../aria-ios (override with IOS_DIR=...)
+```
+
+The XCFramework holds four slices: `ios-arm64`, `ios-arm64-simulator`,
+`watchos-arm64` and `watchos-arm64-simulator`. The watchOS slices are groundwork
+for on-watch calling and are built without the `ai` features. Deployment targets
+default to 26.0 and can be overridden with `IPHONEOS_DEPLOYMENT_TARGET`,
+`IPHONESIMULATOR_DEPLOYMENT_TARGET`, `WATCHOS_DEPLOYMENT_TARGET` and
+`WATCHOS_SIMULATOR_DEPLOYMENT_TARGET`.
 
 ### For Android
 

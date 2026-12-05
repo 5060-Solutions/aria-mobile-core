@@ -2,17 +2,23 @@
 # Build aria-mobile-core for iOS and update the iOS app.
 #
 # Prerequisites:
-#   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+#   rustup target add aarch64-apple-ios aarch64-apple-ios-sim \
+#       aarch64-apple-watchos aarch64-apple-watchos-sim
 #   Xcode + xcodegen installed
 #
 # Usage:
 #   ./build-ios.sh [debug|release]
+#
+# Environment overrides:
+#   IOS_DIR   aria-ios checkout to update (default: ../aria-ios)
+#   IPHONEOS_DEPLOYMENT_TARGET, IPHONESIMULATOR_DEPLOYMENT_TARGET,
+#   WATCHOS_DEPLOYMENT_TARGET, WATCHOS_SIMULATOR_DEPLOYMENT_TARGET (default 26.0)
 
 set -euo pipefail
 
 MODE="${1:-release}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-IOS_DIR="$SCRIPT_DIR/../aria-ios"
+IOS_DIR="${IOS_DIR:-$SCRIPT_DIR/../aria-ios}"
 BRIDGE_DIR="$IOS_DIR/AriaSoftphone/Bridge"
 FRAMEWORK_DIR="$IOS_DIR/AriaMobileCore.xcframework"
 
@@ -22,6 +28,13 @@ if [ "$MODE" = "release" ]; then
     CARGO_FLAGS="--release"
     TARGET_DIR="release"
 fi
+
+# Deployment targets (match aria-ios build-rust.sh); the C deps (aws-lc, opus)
+# read these through the cc crate.
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
+export IPHONESIMULATOR_DEPLOYMENT_TARGET="${IPHONESIMULATOR_DEPLOYMENT_TARGET:-26.0}"
+export WATCHOS_DEPLOYMENT_TARGET="${WATCHOS_DEPLOYMENT_TARGET:-26.0}"
+export WATCHOS_SIMULATOR_DEPLOYMENT_TARGET="${WATCHOS_SIMULATOR_DEPLOYMENT_TARGET:-$WATCHOS_DEPLOYMENT_TARGET}"
 
 cd "$SCRIPT_DIR"
 
@@ -34,6 +47,13 @@ cargo rustc $CARGO_FLAGS --target aarch64-apple-ios --lib --crate-type staticlib
 # Build simulator library
 echo "Building aarch64-apple-ios-sim (simulator)..."
 cargo rustc $CARGO_FLAGS --target aarch64-apple-ios-sim --lib --crate-type staticlib
+
+# Build watchOS libraries (no `ai` features)
+echo "Building aarch64-apple-watchos (device)..."
+cargo rustc $CARGO_FLAGS --target aarch64-apple-watchos --lib --crate-type staticlib
+
+echo "Building aarch64-apple-watchos-sim (simulator)..."
+cargo rustc $CARGO_FLAGS --target aarch64-apple-watchos-sim --lib --crate-type staticlib
 
 # Universal simulator lib (just arm64 sim for now)
 SIM_LIB="target/universal-ios-sim/$TARGET_DIR"
@@ -60,6 +80,10 @@ xcodebuild -create-xcframework \
     -library "target/aarch64-apple-ios/$TARGET_DIR/libaria_mobile_core.a" \
     -headers "$HEADERS_DIR" \
     -library "$SIM_LIB/libaria_mobile_core.a" \
+    -headers "$HEADERS_DIR" \
+    -library "target/aarch64-apple-watchos/$TARGET_DIR/libaria_mobile_core.a" \
+    -headers "$HEADERS_DIR" \
+    -library "target/aarch64-apple-watchos-sim/$TARGET_DIR/libaria_mobile_core.a" \
     -headers "$HEADERS_DIR" \
     -output "$FRAMEWORK_DIR"
 
