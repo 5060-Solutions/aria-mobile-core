@@ -18,6 +18,7 @@ mod net_tests;
 mod originate;
 mod provision;
 mod registration;
+mod tls;
 mod types;
 
 use std::collections::{HashMap, HashSet, VecDeque};

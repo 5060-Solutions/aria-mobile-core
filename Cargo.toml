@@ -63,8 +63,20 @@ rtp-engine = { git = "https://github.com/5060-Solutions/rtp-engine.git", rev = "
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
 
-# HTTP client for gateway API
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+# HTTP client for gateway API.
+#
+# `rustls-tls-no-provider` leaves the crypto provider to us: plain `rustls-tls`
+# hard-wires `ring`, whose TLS 1.3 key exchange has no post-quantum group.
+# `src/tls.rs` builds the one ClientConfig every client uses, on aws-lc-rs.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-no-provider", "stream"] }
+
+# TLS for those clients. aws-lc-rs is the provider that offers the hybrid
+# X25519MLKEM768 key exchange (and prefers it); `ring` does not. Building it
+# compiles C: see the "Building" notes in README.md. `prefer-post-quantum`
+# puts the hybrid first on rustls < 0.23.48 and is a no-op from there on.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+# Trust roots, the same set reqwest's `rustls-tls` used.
+webpki-roots = "1"
 
 # Streaming response bodies with a size cap (prevents OOM from a hostile gateway)
 futures-util = { version = "0.3", default-features = false }
@@ -90,6 +102,10 @@ libc = "0.2"
 # Only init_runtime() on Android uses it, behind #[cfg(target_os = "android")].
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.14"
+
+[dev-dependencies]
+# A throwaway certificate for the loopback TLS handshake tests (src/tls.rs).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [build-dependencies]
 uniffi = { version = "0.28", features = ["build"] }

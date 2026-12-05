@@ -61,6 +61,24 @@ cargo build
 
 Requires Android NDK. Set `ANDROID_NDK_HOME` environment variable.
 
+### TLS and build tools
+
+HTTPS (the gateway and setup-server clients, `src/tls.rs`) runs on rustls with
+the **aws-lc-rs** provider, which offers the hybrid post-quantum key exchange
+X25519MLKEM768 in TLS 1.3 and falls back to classical groups (and TLS 1.2) for
+servers that do not know it. `aws-lc-sys` compiles C, so a build needs a C
+toolchain and CMake; CMake was already required for Opus. Nothing else is
+needed on macOS, iOS or the NDK targets.
+
+For `armv7-linux-androideabi` the `cc` crate guesses the compiler name
+`arm-linux-androideabi-clang`, which the NDK does not ship. Point it at the
+right one:
+
+```bash
+export CC_armv7_linux_androideabi=armv7a-linux-androideabi24-clang
+export AR_armv7_linux_androideabi=llvm-ar
+```
+
 ## UniFFI Interface
 
 The API is defined in `src/aria_mobile.udl`. Key types:

@@ -249,6 +249,7 @@ fn unreadable() -> ProvisionError {
 
 fn client(timeout: Duration) -> Result<reqwest::Client, ProvisionError> {
     reqwest::Client::builder()
+        .use_preconfigured_tls(crate::tls::client_config())
         // A redirect could send the request somewhere other than the host the
         // user was shown, so a 3xx is a failure like any other non-200.
         .redirect(reqwest::redirect::Policy::none())
