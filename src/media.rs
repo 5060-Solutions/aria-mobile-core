@@ -3045,9 +3045,18 @@ mod conference_tests {
             .map(|c| c.iter().map(|&s| i32::from(s)).sum::<i32>() / c.len() as i32)
             .collect();
         assert!(frames.iter().any(|&l| near(l, 5000)), "speaker {frames:?}");
-        // One microphone reader: the second leg never asks the platform.
-        let captures = bridge.captures.load(Ordering::Relaxed);
-        assert!(captures > 0 && captures <= 45, "{captures} captures");
+        // One microphone reader: the second leg never asks the platform. The
+        // first leg reads once per frame it sends; a second reader would
+        // double that. (Counted against frames sent, not wall time: the 20 ms
+        // grid sends as many frames as the clock allows, so a loaded machine
+        // that stretches the test's own sleeps makes more of them.)
+        let captures = bridge.captures.load(Ordering::Relaxed) as u64;
+        let (sent_a, sent_b) = (a.stats().packets_sent, b.stats().packets_sent);
+        assert!(sent_b > 1, "the second leg sent {sent_b} frames");
+        assert!(
+            captures > 0 && captures <= sent_a + 1,
+            "{captures} captures for {sent_a} + {sent_b} frames sent"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
