@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
+use hickory_resolver::name_server::TokioConnectionProvider;
 use hickory_resolver::proto::rr::rdata::SRV;
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::TokioResolver;
 
 /// A resolved SIP server target with priority/weight from SRV records.
 #[derive(Debug, Clone)]
@@ -46,7 +47,7 @@ struct CacheEntry {
 /// resolver is dropped and rebuilt on every network change and after any
 /// failed lookup, so it never keeps asking the previous network's servers.
 pub struct SrvResolver {
-    resolver: Mutex<Option<Arc<TokioAsyncResolver>>>,
+    resolver: Mutex<Option<Arc<TokioResolver>>>,
     /// Servers the platform supplied; `None` means read the system config.
     servers: RwLock<Option<Vec<Server>>>,
     builds: std::sync::atomic::AtomicUsize,
@@ -113,7 +114,7 @@ impl SrvResolver {
     }
 
     /// The current resolver, built if there is none.
-    fn resolver(&self) -> Result<Arc<TokioAsyncResolver>, String> {
+    fn resolver(&self) -> Result<Arc<TokioResolver>, String> {
         let mut slot = self
             .resolver
             .lock()
@@ -122,7 +123,11 @@ impl SrvResolver {
             return Ok(Arc::clone(r));
         }
         let (config, opts) = self.config()?;
-        let r = Arc::new(TokioAsyncResolver::tokio(config, opts));
+        let r = Arc::new(
+            TokioResolver::builder_with_config(config, TokioConnectionProvider::default())
+                .with_options(opts)
+                .build(),
+        );
         self.builds
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *slot = Some(Arc::clone(&r));
@@ -395,7 +400,8 @@ fn clamp_ttl(d: Duration) -> Duration {
 /// only answers over TLS yields no SRV answers, and the lookup falls back to
 /// A/AAAA through the platform resolver.
 fn config_for(servers: &[Server]) -> ResolverConfig {
-    use hickory_resolver::config::{NameServerConfig, Protocol};
+    use hickory_resolver::config::NameServerConfig;
+    use hickory_resolver::proto::xfer::Protocol;
     let mut group = NameServerConfigGroup::new();
     for s in servers {
         for protocol in [Protocol::Udp, Protocol::Tcp] {
@@ -403,6 +409,7 @@ fn config_for(servers: &[Server]) -> ResolverConfig {
                 socket_addr: s.socket_addr(53),
                 protocol,
                 tls_dns_name: None,
+                http_endpoint: None,
                 trust_negative_responses: false,
                 bind_addr: None,
             });

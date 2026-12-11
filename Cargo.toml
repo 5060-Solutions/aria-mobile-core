@@ -42,7 +42,7 @@ ai-summaries = ["ai", "aria-ai-core/stt-whisper-with-llm"]
 
 [dependencies]
 # UniFFI for Swift/Kotlin bindings
-uniffi = { version = "0.28", features = ["cli"] }
+uniffi = { version = "0.33", features = ["cli"] }
 
 # Optional on-device AI. `default-features = false` keeps its HTTP stack and
 # SQLite out unless a host asks for them; the mobile hosts enable what they need
@@ -54,21 +54,23 @@ aria-ai-core = { path = "../aria-ai-core", optional = true, default-features = f
 ] }
 
 # RTP media engine (no device feature on mobile — we use platform audio).
-# Pinned, because Cargo.lock is not committed: 07b937b builds Opus through
+# Pinned, because Cargo.lock is not committed: 82b59d7 is rtp-engine's
+# December dependency update (rust-version 1.89). Opus comes through
 # opusic-c / opusic-sys (reference libopus 1.6.1 from source, CMake >= 3.16,
-# pre-generated bindings), replacing audiopus. Only one libopus may be linked
-# into the app, so nothing else in the mobile stack may pull audiopus.
-rtp-engine = { git = "https://github.com/5060-Solutions/rtp-engine.git", rev = "07b937b87bf2d1187940227dec06b0e40f3a32fd", default-features = false, features = ["g711", "opus", "srtp"] }
+# pre-generated bindings). Only one libopus may be linked into the app, so
+# nothing else in the mobile stack may pull audiopus.
+rtp-engine = { git = "https://github.com/5060-Solutions/rtp-engine.git", rev = "82b59d73117587b9eddcf6169f750ce558934b16", default-features = false, features = ["g711", "opus", "srtp"] }
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
 
 # HTTP client for gateway API.
 #
-# `rustls-tls-no-provider` leaves the crypto provider to us: plain `rustls-tls`
-# hard-wires `ring`, whose TLS 1.3 key exchange has no post-quantum group.
-# `src/tls.rs` builds the one ClientConfig every client uses, on aws-lc-rs.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-no-provider", "stream"] }
+# `rustls-no-provider` leaves the crypto provider and the trust roots to us:
+# `src/tls.rs` builds the one ClientConfig every client uses, on aws-lc-rs
+# (for the post-quantum key exchange) with the webpki roots, and every client
+# is handed it through `use_preconfigured_tls`.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "stream"] }
 
 # TLS for those clients. aws-lc-rs is the provider that offers the hybrid
 # X25519MLKEM768 key exchange (and prefers it); `ring` does not. Building it
@@ -88,27 +90,32 @@ url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# DNS SRV resolution
-hickory-resolver = { version = "0.24", features = ["tokio-runtime"] }
+# DNS SRV resolution.
+#
+# Held at 0.25: 0.26 replaced NameServerConfig's `socket_addr` with a bare
+# `IpAddr`, which drops the scope id that src/dns.rs keeps for a link-local
+# IPv6 server (`fe80::1%wlan0`). On a network whose only DNS server is
+# link-local, SRV would then quietly stop working.
+hickory-resolver = { version = "0.25", features = ["tokio", "system-config"] }
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
 log = "0.4"
 thiserror = "2"
 once_cell = "1"
-rand = "0.9"
+rand = "0.10"
 libc = "0.2"
 
 # Only init_runtime() on Android uses it, behind #[cfg(target_os = "android")].
 [target.'cfg(target_os = "android")'.dependencies]
-android_logger = "0.14"
+android_logger = "0.15"
 
 [dev-dependencies]
 # A throwaway certificate for the loopback TLS handshake tests (src/tls.rs).
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [build-dependencies]
-uniffi = { version = "0.28", features = ["build"] }
+uniffi = { version = "0.33", features = ["build"] }
 
 # Must be repeated here: [patch.crates-io] only applies at a workspace root, so
 # depending on aria-ai-core does not inherit its patches. Without this,
