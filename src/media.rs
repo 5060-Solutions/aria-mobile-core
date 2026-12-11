@@ -76,6 +76,14 @@ pub struct MobileMediaSession {
     packets_received: Arc<AtomicU64>,
     bytes_sent: Arc<AtomicU64>,
     bytes_received: Arc<AtomicU64>,
+    /// Receive-side loss and jitter, fed by the RX thread.
+    rx_quality: Arc<Mutex<crate::quality::RxQuality>>,
+    /// Microphone reads, and those that came back short or empty (the
+    /// platform had less than a frame ready, so silence was padded in).
+    capture_reads: Arc<AtomicU64>,
+    capture_short: Arc<AtomicU64>,
+    /// (when, sent, received) samples for the per-second rates.
+    rate_samples: Mutex<std::collections::VecDeque<(std::time::Instant, u64, u64)>>,
     // Audio levels (RMS * 1000, stored as u64 for atomic access)
     rx_level: Arc<AtomicU64>,
     tx_level: Arc<AtomicU64>,
@@ -297,6 +305,68 @@ impl Rebinder {
     }
 }
 
+/// Counts the platform's microphone reads on the way through, and those
+/// that returned less than the frame asked for. Wrapped around the bridge
+/// once per session, so the TX loop itself is untouched.
+struct CountingBridge {
+    inner: Arc<dyn PlatformAudioBridge>,
+    reads: Arc<AtomicU64>,
+    short: Arc<AtomicU64>,
+}
+
+impl PlatformAudioBridge for CountingBridge {
+    fn on_playback_audio(&self, samples: Vec<i16>, sample_rate: u32) {
+        self.inner.on_playback_audio(samples, sample_rate);
+    }
+
+    fn on_capture_audio(&self, sample_rate: u32, frame_size: u32) -> Vec<i16> {
+        let pcm = self.inner.on_capture_audio(sample_rate, frame_size);
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if pcm.len() < frame_size as usize {
+            self.short.fetch_add(1, Ordering::Relaxed);
+        }
+        pcm
+    }
+}
+
+/// How far back the per-second rates look, and the least span they need.
+const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+const RATE_MIN_SPAN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Record (now, sent, received) and return the rates against the oldest
+/// sample in the window.
+fn rate_from_samples(
+    samples: &mut std::collections::VecDeque<(std::time::Instant, u64, u64)>,
+    now: std::time::Instant,
+    sent: u64,
+    received: u64,
+) -> (Option<f64>, Option<f64>) {
+    while samples
+        .front()
+        .is_some_and(|(at, _, _)| now.saturating_duration_since(*at) > RATE_WINDOW)
+    {
+        samples.pop_front();
+    }
+    let rates = samples.front().and_then(|(at, s, r)| {
+        let span = now.saturating_duration_since(*at);
+        (span >= RATE_MIN_SPAN).then(|| {
+            let secs = span.as_secs_f64();
+            (
+                sent.saturating_sub(*s) as f64 / secs,
+                received.saturating_sub(*r) as f64 / secs,
+            )
+        })
+    });
+    // Keep at most one sample per 250 ms, so many readers do not grow it.
+    let fresh = samples.back().is_none_or(|(at, _, _)| {
+        now.saturating_duration_since(*at) >= std::time::Duration::from_millis(250)
+    });
+    if fresh {
+        samples.push_back((now, sent, received));
+    }
+    (rates.map(|r| r.0), rates.map(|r| r.1))
+}
+
 /// A session's place in a local conference: the mixer and the leg index.
 type ConferenceSlot = Arc<Mutex<Option<(Arc<Conference>, usize)>>>;
 
@@ -332,6 +402,13 @@ impl MobileMediaSession {
             packets_received: Arc::new(AtomicU64::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
             bytes_received: Arc::new(AtomicU64::new(0)),
+            rx_quality: Arc::new(Mutex::new(crate::quality::RxQuality::new(
+                codec.clock_rate(),
+                std::time::Instant::now(),
+            ))),
+            capture_reads: Arc::new(AtomicU64::new(0)),
+            capture_short: Arc::new(AtomicU64::new(0)),
+            rate_samples: Mutex::new(std::collections::VecDeque::new()),
             rx_level: Arc::new(AtomicU64::new(0)),
             tx_level: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "ai")]
@@ -425,6 +502,15 @@ impl MobileMediaSession {
         let codec = self.codec();
         let codec_type = codec.to_rtp_codec();
         let sample_rate = codec.clock_rate();
+        // The codec is final now (the answer may have changed it), and so is
+        // its RTP clock; the stats start from here.
+        *locked(&self.rx_quality) =
+            crate::quality::RxQuality::new(sample_rate, std::time::Instant::now());
+        let bridge: Arc<dyn PlatformAudioBridge> = Arc::new(CountingBridge {
+            inner: bridge,
+            reads: Arc::clone(&self.capture_reads),
+            short: Arc::clone(&self.capture_short),
+        });
         let frame_samples: u32 = match codec {
             AudioCodec::Opus => 960, // 20ms at 48kHz
             _ => 160,                // 20ms at 8kHz
@@ -439,6 +525,7 @@ impl MobileMediaSession {
             let pkts_rx = self.packets_received.clone();
             let bytes_rx = self.bytes_received.clone();
             let rx_level = self.rx_level.clone();
+            let rx_quality = self.rx_quality.clone();
             let bridge_rx = bridge.clone();
             #[cfg(feature = "ai")]
             let ai_tap_rx = self.ai_tap.clone();
@@ -516,6 +603,8 @@ impl MobileMediaSession {
                         bytes_rx.fetch_add(len as u64, Ordering::Relaxed);
 
                         if on_hold.load(Ordering::Relaxed) {
+                            // What goes unread while held is not loss.
+                            locked(&rx_quality).pause();
                             continue;
                         }
 
@@ -551,11 +640,19 @@ impl MobileMediaSession {
                         };
 
                         // Skip telephone-event packets: the types the SDP
-                        // negotiated, not a fixed 101.
-                        if locked(&dtmf_events_rx)
+                        // negotiated, not a fixed 101. They share the audio
+                        // stream's sequence numbers, so they count for loss.
+                        let is_event = locked(&dtmf_events_rx)
                             .iter()
-                            .any(|(pt, _)| *pt == header.payload_type)
-                        {
+                            .any(|(pt, _)| *pt == header.payload_type);
+                        locked(&rx_quality).on_packet(
+                            header.ssrc,
+                            header.sequence,
+                            header.timestamp,
+                            !is_event,
+                            std::time::Instant::now(),
+                        );
+                        if is_event {
                             continue;
                         }
 
@@ -965,13 +1062,74 @@ impl MobileMediaSession {
     }
 
     pub fn stats(&self) -> MediaStats {
+        let rx = self.rx_snapshot();
         MediaStats {
             packets_sent: self.packets_sent.load(Ordering::Relaxed),
             packets_received: self.packets_received.load(Ordering::Relaxed),
             bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
             bytes_received: self.bytes_received.load(Ordering::Relaxed),
+            jitter_ms: rx.jitter_ms,
+            packet_loss: u32::try_from(rx.packets_lost).unwrap_or(u32::MAX),
             ..Default::default()
         }
+    }
+
+    /// Receive-side loss and jitter as of now.
+    pub fn rx_snapshot(&self) -> crate::quality::RxSnapshot {
+        locked(&self.rx_quality).snapshot(std::time::Instant::now())
+    }
+
+    /// The live quality figures of this call. `call_id` and `encrypted`
+    /// come from the caller, which knows them.
+    pub fn call_stats(&self, call_id: String) -> CallStats {
+        let now = std::time::Instant::now();
+        let sent = self.packets_sent.load(Ordering::Relaxed);
+        let received = self.packets_received.load(Ordering::Relaxed);
+        let (sent_per_second, received_per_second) = self.rates(now, sent, received);
+        let rx = locked(&self.rx_quality).snapshot(now);
+        let codec = self.codec();
+        let on_hold = self.on_hold.load(Ordering::Relaxed);
+        let rtt_ms = None; // no RTCP on the mobile media path
+        let (mos, quality) = crate::quality::assess(codec, &rx, rtt_ms, on_hold);
+        CallStats {
+            call_id,
+            codec: codec.name().to_string(),
+            clock_rate: codec.clock_rate(),
+            encrypted: self.srtp_active(),
+            on_hold,
+            packets_sent: sent,
+            packets_received: received,
+            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            bytes_received: self.bytes_received.load(Ordering::Relaxed),
+            packets_expected: rx.packets_expected,
+            packets_lost: rx.packets_lost,
+            loss_percent: rx.loss_percent(),
+            recent_loss_percent: rx.recent_loss_percent(),
+            jitter_ms: rx.jitter_ms,
+            sent_per_second,
+            received_per_second,
+            capture_reads: self.capture_reads.load(Ordering::Relaxed),
+            capture_short_reads: self.capture_short.load(Ordering::Relaxed),
+            ms_since_last_packet: rx.ms_since_last_packet,
+            rtt_ms,
+            remote_address: locked(&self.remote_addr).to_string(),
+            local_port: self.local_port(),
+            mos,
+            quality,
+        }
+    }
+
+    /// Packets sent and received per second over the last few seconds,
+    /// measured between reads of the stats: null until two reads at least
+    /// a second apart.
+    fn rates(
+        &self,
+        now: std::time::Instant,
+        sent: u64,
+        received: u64,
+    ) -> (Option<f64>, Option<f64>) {
+        let mut samples = locked(&self.rate_samples);
+        rate_from_samples(&mut samples, now, sent, received)
     }
 
     /// Get current RX audio level (RMS * 1000).
@@ -2479,6 +2637,124 @@ mod ai_tap_tests {
         );
 
         f.session.stop();
+    }
+}
+
+/// `call_stats` reads real counters off a running session.
+#[cfg(test)]
+mod call_stats_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Gives the TX loop half-frames every other read.
+    struct HalfMic(AtomicU64);
+
+    impl PlatformAudioBridge for HalfMic {
+        fn on_playback_audio(&self, _: Vec<i16>, _: u32) {}
+        fn on_capture_audio(&self, _: u32, frame_size: u32) -> Vec<i16> {
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            let len = if n.is_multiple_of(2) {
+                frame_size
+            } else {
+                frame_size / 2
+            };
+            vec![500_i16; len as usize]
+        }
+    }
+
+    fn pcmu(seq: u16) -> Vec<u8> {
+        let mut pkt =
+            rtp_engine::rtp::RtpHeader::new(0, seq, u32::from(seq) * 160, 0x99).to_bytes();
+        pkt.extend(std::iter::repeat_n(0_u8, 160));
+        pkt
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn call_stats_reports_measured_loss_rates_and_short_capture_reads() {
+        let placeholder: SocketAddr = "0.0.0.0:0".parse().expect("addr");
+        let session = MobileMediaSession::new(placeholder, AudioCodec::Pcmu)
+            .await
+            .expect("media session");
+        let target: SocketAddr = format!("127.0.0.1:{}", session.local_port())
+            .parse()
+            .expect("addr");
+        let peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        session.start_with_bridge(Arc::new(HalfMic(AtomicU64::new(0))));
+
+        let first = session.call_stats("c1".into());
+        assert_eq!(first.call_id, "c1");
+        assert_eq!(first.codec, "PCMU");
+        assert_eq!(first.clock_rate, 8000);
+        assert!(!first.encrypted);
+        assert_eq!(first.sent_per_second, None, "no rate from one read");
+        assert_eq!(first.rtt_ms, None);
+
+        // 100 packets, every tenth missing.
+        for seq in 0..100u16 {
+            if seq % 10 != 5 {
+                let _ = peer.send_to(&pcmu(seq), target).await;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let s = session.call_stats("c1".into());
+        session.stop();
+        assert_eq!(s.packets_expected, 100);
+        assert_eq!(s.packets_lost, 10);
+        assert!((s.loss_percent - 10.0).abs() < 1e-9, "{}", s.loss_percent);
+        assert!(s.packets_received >= 90);
+        assert!(s.ms_since_last_packet.is_some());
+        let sent = s.sent_per_second.expect("a rate after a second");
+        assert!(sent > 10.0 && sent < 60.0, "{sent}");
+        assert!(s.received_per_second.expect("rx rate") > 10.0);
+        assert!(s.capture_reads > 10);
+        let half = s.capture_short_reads as f64 / s.capture_reads as f64;
+        assert!((0.4..=0.6).contains(&half), "{half}");
+        assert!(
+            s.remote_address.starts_with("127.0.0.1:"),
+            "{}",
+            s.remote_address
+        );
+        // 10 % loss with no concealment is a poor call.
+        assert_eq!(s.quality, CallQuality::Poor);
+        assert!(s.mos.expect("mos") < 3.0);
+        assert_eq!(session.stats().packet_loss, 10);
+    }
+
+    #[test]
+    fn rates_need_a_second_and_forget_old_samples() {
+        let mut samples = std::collections::VecDeque::new();
+        let t0 = Instant::now();
+        assert_eq!(rate_from_samples(&mut samples, t0, 0, 0), (None, None));
+        let half = t0 + Duration::from_millis(500);
+        assert_eq!(rate_from_samples(&mut samples, half, 25, 25), (None, None));
+        let (tx, rx) = rate_from_samples(&mut samples, t0 + Duration::from_secs(2), 82, 100);
+        assert!((tx.unwrap() - 41.0).abs() < 1e-9);
+        assert!((rx.unwrap() - 50.0).abs() < 1e-9);
+        // Ten seconds on, only the last five count.
+        for i in 3..=12u64 {
+            rate_from_samples(
+                &mut samples,
+                t0 + Duration::from_secs(i),
+                82 + (i - 2) * 50,
+                0,
+            );
+        }
+        assert!(samples.len() <= 6, "{}", samples.len());
+        let (tx, _) =
+            rate_from_samples(&mut samples, t0 + Duration::from_secs(13), 82 + 11 * 50, 0);
+        assert!((tx.unwrap() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn many_readers_do_not_grow_the_samples() {
+        let mut samples = std::collections::VecDeque::new();
+        let t0 = Instant::now();
+        for i in 0..1000u32 {
+            rate_from_samples(&mut samples, t0 + Duration::from_millis(u64::from(i)), 0, 0);
+        }
+        assert!(samples.len() <= 5, "{}", samples.len());
     }
 }
 

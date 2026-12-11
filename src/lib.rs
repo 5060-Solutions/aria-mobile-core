@@ -17,6 +17,7 @@ mod media;
 mod net_tests;
 mod originate;
 mod provision;
+mod quality;
 mod registration;
 mod tls;
 mod types;
@@ -3109,6 +3110,20 @@ impl AriaMobileEngine {
             .get(&call_id)
             .and_then(|c| c.media.as_ref())
             .map(|m| m.stats())
+    }
+
+    /// Live quality figures of a call with media (connected or held); null
+    /// for an unknown call or one that has no media yet. Cheap: read it once
+    /// a second while a stats view is open.
+    pub fn call_stats(&self, call_id: String) -> Option<CallStats> {
+        let calls = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        calls
+            .get(&call_id)
+            .and_then(|c| c.media.as_ref())
+            .map(|m| m.call_stats(call_id.clone()))
     }
 
     /// Get RX audio level (0.0 = silence, ~4000+ = loud speech).
