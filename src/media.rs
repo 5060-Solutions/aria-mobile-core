@@ -70,6 +70,9 @@ pub struct MobileMediaSession {
     dtmf_tx: Mutex<Option<std::sync::mpsc::Sender<String>>>,
     // Stats
     packets_sent: Arc<AtomicU64>,
+    /// Ticks where the microphone had no frame ready, even after the bounded
+    /// retry, so silence was sent instead (see `capture_frame`).
+    capture_fallbacks: Arc<AtomicU64>,
     packets_received: Arc<AtomicU64>,
     bytes_sent: Arc<AtomicU64>,
     bytes_received: Arc<AtomicU64>,
@@ -325,6 +328,7 @@ impl MobileMediaSession {
             dtmf_events: Arc::new(Mutex::new(vec![(101, 8000)])),
             dtmf_tx: Mutex::new(None),
             packets_sent: Arc::new(AtomicU64::new(0)),
+            capture_fallbacks: Arc::new(AtomicU64::new(0)),
             packets_received: Arc::new(AtomicU64::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
             bytes_received: Arc::new(AtomicU64::new(0)),
@@ -632,6 +636,7 @@ impl MobileMediaSession {
             let tx_ts = self.tx_ts.clone();
             let pt = codec.payload_type();
             let pkts_tx = self.packets_sent.clone();
+            let fallbacks_tx = self.capture_fallbacks.clone();
             let bytes_tx = self.bytes_sent.clone();
             let tx_level = self.tx_level.clone();
             #[cfg(feature = "ai")]
@@ -656,12 +661,14 @@ impl MobileMediaSession {
                         }
                     };
 
-                    let frame_duration = std::time::Duration::from_millis(20);
+                    let mut pacer = FramePacer::new(std::time::Duration::from_millis(20));
 
                     log::info!("RTP TX thread started, ssrc={}, pt={}", ssrc, pt);
 
                     while running.load(Ordering::Relaxed) {
-                        tokio::time::sleep(frame_duration).await;
+                        // Wait for this frame's slot on a fixed 20 ms grid, not
+                        // 20 ms after the last frame was finished (see FramePacer).
+                        pacer.wait().await;
 
                         let remote = *remote_addr
                             .lock()
@@ -686,7 +693,14 @@ impl MobileMediaSession {
                             let mic = if muted.load(Ordering::Relaxed) {
                                 vec![0i16; frame_samples as usize]
                             } else {
-                                let captured = bridge.on_capture_audio(sample_rate, frame_samples);
+                                let captured = capture_frame(
+                                    &*bridge,
+                                    sample_rate,
+                                    frame_samples,
+                                    pacer.next_deadline(),
+                                    &fallbacks_tx,
+                                )
+                                .await;
                                 if captured.is_empty() {
                                     vec![0i16; frame_samples as usize]
                                 } else {
@@ -942,6 +956,12 @@ impl MobileMediaSession {
             return;
         }
         *locked(&self.dtmf_events) = events;
+    }
+
+    /// How many 20 ms ticks sent silence because the microphone had no frame
+    /// ready. Zero on a healthy call.
+    pub fn capture_fallbacks(&self) -> u64 {
+        self.capture_fallbacks.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> MediaStats {
@@ -2011,6 +2031,193 @@ pub(crate) async fn local_interface_ip_towards(towards: Option<SocketAddr>) -> S
 /// `MobileMediaSession` is started, genuine RTP is sent at its socket, and the
 /// AI session is checked for accumulated audio. A tap wired to the wrong leg,
 /// dropped after mute, or left attached after detach would fail here.
+/// The send clock: frame `n` is due at `start + n * period`, however long the
+/// frames before it took to capture, encode and send.
+///
+/// The loop used to `sleep(20 ms)` at the top of every iteration, so a cycle
+/// lasted 20 ms plus its own work (the platform capture callback, the encode,
+/// SRTP, the send). The RTP timestamp still advanced a full 960 samples per
+/// packet, so a phone with about 4-5 ms of work per cycle made 40-42 packets
+/// a second and 80-84% of real time in audio, and the far end's jitter buffer
+/// underran constantly. Sleeping to an absolute deadline makes the work
+/// overlap the wait instead of adding to it.
+struct FramePacer {
+    period: std::time::Duration,
+    next: tokio::time::Instant,
+}
+
+impl FramePacer {
+    /// A stall longer than this many periods is not caught up with a burst
+    /// of packets; the grid restarts from now.
+    const MAX_LAG_PERIODS: u32 = 5;
+
+    fn new(period: std::time::Duration) -> Self {
+        Self {
+            period,
+            next: tokio::time::Instant::now() + period,
+        }
+    }
+
+    /// When the frame after the one just released is due; retries inside a
+    /// tick must not run past it.
+    fn next_deadline(&self) -> tokio::time::Instant {
+        self.next
+    }
+
+    /// Sleep until the next frame is due, then schedule the one after it.
+    async fn wait(&mut self) {
+        tokio::time::sleep_until(self.next).await;
+        self.next += self.period;
+        let now = tokio::time::Instant::now();
+        if now > self.next + self.period * Self::MAX_LAG_PERIODS {
+            self.next = now + self.period;
+        }
+    }
+}
+
+/// How long one tick waits for a microphone frame that is nearly ready.
+const CAPTURE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_millis(5);
+const CAPTURE_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Ask the platform for one microphone frame. A bridge that does not block
+/// (iOS) returns empty when a tick lands a little before the frame is
+/// complete; retry in 1 ms steps for up to 5 ms, never past `deadline`, before
+/// giving up and letting the caller send silence. A frame that is ready, or a
+/// bridge that blocks until it is (Android), returns on the first call.
+async fn capture_frame(
+    bridge: &dyn PlatformAudioBridge,
+    sample_rate: u32,
+    frame_samples: u32,
+    deadline: tokio::time::Instant,
+    fallbacks: &AtomicU64,
+) -> Vec<i16> {
+    let mut captured = bridge.on_capture_audio(sample_rate, frame_samples);
+    if captured.is_empty() {
+        let give_up = (tokio::time::Instant::now() + CAPTURE_RETRY_WINDOW).min(deadline);
+        while captured.is_empty() && tokio::time::Instant::now() + CAPTURE_RETRY_STEP <= give_up {
+            tokio::time::sleep(CAPTURE_RETRY_STEP).await;
+            captured = bridge.on_capture_audio(sample_rate, frame_samples);
+        }
+    }
+    if captured.is_empty() {
+        let n = fallbacks.fetch_add(1, Ordering::Relaxed) + 1;
+        // Never per frame: a dead microphone would log 50 lines a second.
+        if n == 1 || n % 250 == 0 {
+            log::warn!("microphone had no frame ready; sent silence ({n} so far)");
+        }
+    }
+    captured
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Capture, encode and send take time (5 ms: encode and send; 20 ms: an
+    /// Android `AudioRecord.read` that blocks for a whole frame). Ten virtual
+    /// seconds must still make 500 frames, so a timestamp step of 960 per
+    /// frame is real time.
+    #[tokio::test(start_paused = true)]
+    async fn frames_are_sent_at_real_time_cadence_despite_work() {
+        for work_ms in [5u64, 19, 20] {
+            let start = tokio::time::Instant::now();
+            let mut pacer = FramePacer::new(Duration::from_millis(20));
+            let mut sent = 0u32;
+            while tokio::time::Instant::now() - start < Duration::from_secs(10) {
+                pacer.wait().await;
+                tokio::time::sleep(Duration::from_millis(work_ms)).await; // the work
+                sent += 1;
+            }
+            assert!(
+                (499..=501).contains(&sent),
+                "{work_ms} ms of work: sent {sent} frames in 10 s"
+            );
+        }
+    }
+
+    /// A non-blocking microphone: a frame is ready `ready_after` after the
+    /// previous frame was due, as on iOS where the tap fills a buffer.
+    struct FakeMic {
+        ready_at: Mutex<tokio::time::Instant>,
+        calls: AtomicU64,
+    }
+    impl PlatformAudioBridge for FakeMic {
+        fn on_playback_audio(&self, _s: Vec<i16>, _r: u32) {}
+        fn on_capture_audio(&self, _r: u32, frame: u32) -> Vec<i16> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut at = self.ready_at.lock().unwrap();
+            if tokio::time::Instant::now() >= *at {
+                *at += Duration::from_millis(20);
+                vec![1; frame as usize]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    /// Run the TX loop's pacing and capture for ten virtual seconds.
+    async fn run_ten_seconds(mic: &FakeMic) -> (u32, u32, u64) {
+        let start = tokio::time::Instant::now();
+        let fallbacks = AtomicU64::new(0);
+        let mut pacer = FramePacer::new(Duration::from_millis(20));
+        let (mut sent, mut silent) = (0u32, 0u32);
+        while tokio::time::Instant::now() - start < Duration::from_secs(10) {
+            pacer.wait().await;
+            let f = capture_frame(mic, 48000, 960, pacer.next_deadline(), &fallbacks).await;
+            sent += 1;
+            if f.is_empty() {
+                silent += 1;
+            }
+        }
+        (sent, silent, fallbacks.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_ready_3_ms_late_is_waited_for_not_replaced_by_silence() {
+        let mic = FakeMic {
+            ready_at: Mutex::new(tokio::time::Instant::now() + Duration::from_millis(23)),
+            calls: AtomicU64::new(0),
+        };
+        let (sent, silent, fallbacks) = run_ten_seconds(&mic).await;
+        assert!((499..=501).contains(&sent), "sent {sent}");
+        assert_eq!((silent, fallbacks), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_microphone_sends_silence_at_50_per_second_with_bounded_polling() {
+        let mic = FakeMic {
+            ready_at: Mutex::new(tokio::time::Instant::now() + Duration::from_secs(3600)),
+            calls: AtomicU64::new(0),
+        };
+        let (sent, silent, fallbacks) = run_ten_seconds(&mic).await;
+        assert!((499..=501).contains(&sent), "sent {sent}");
+        assert_eq!(u64::from(silent), fallbacks);
+        assert_eq!(silent, sent);
+        // 1 call plus at most 5 retries per tick.
+        assert!(
+            mic.calls.load(Ordering::Relaxed) <= u64::from(sent) * 6,
+            "busy loop: {} calls",
+            mic.calls.load(Ordering::Relaxed)
+        );
+    }
+
+    /// A long stall is skipped, not repaid in a burst of back-to-back packets.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_stall_does_not_burst() {
+        let mut pacer = FramePacer::new(Duration::from_millis(20));
+        pacer.wait().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        pacer.wait().await;
+        let resumed = tokio::time::Instant::now();
+        pacer.wait().await;
+        assert!(
+            tokio::time::Instant::now() - resumed >= Duration::from_millis(20),
+            "frames after a stall must be spaced again"
+        );
+    }
+}
+
 #[cfg(all(test, feature = "ai"))]
 mod ai_tap_tests {
     use super::*;
