@@ -290,6 +290,19 @@ dictionary CallStats {
     /// ready in time (`on_capture_audio` returned empty). Zero on a healthy
     /// call; compare with `packets_sent`.
     u64 mic_gaps;
+    /// 20 ms send slots the phone woke up for 10 ms or more late: the send
+    /// thread could not run on time because the device was busy or
+    /// throttled (heavy load, thermal or power limits), not because of the
+    /// network. Zero on a healthy call.
+    u64 late_sends;
+    /// CPU time this app used over the last few seconds, as a percentage of
+    /// one core (can pass 100 on several cores); null until two reads a
+    /// second apart, or where the platform does not report it.
+    f64? cpu_percent;
+    /// The phone is too busy for clean audio: over the last few seconds, at
+    /// least one send slot a second was late (`late_sends`). Audio may break
+    /// up whatever the network does.
+    boolean heavy_load;
     /// Milliseconds since the last incoming packet; null before the first.
     u64? ms_since_last_packet;
     /// Round-trip time. Always null for now: no RTCP on this path.
