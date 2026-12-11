@@ -2056,20 +2056,26 @@ mod pacing_tests {
     use super::*;
     use std::time::Duration;
 
-    /// Capture, encode and send take 5 ms of the clock per frame (the
-    /// measured shape of the phones). Ten virtual seconds must still make
-    /// 500 frames, so a timestamp step of 960 per frame is real time.
+    /// Capture, encode and send take time (5 ms: encode and send; 20 ms: an
+    /// Android `AudioRecord.read` that blocks for a whole frame). Ten virtual
+    /// seconds must still make 500 frames, so a timestamp step of 960 per
+    /// frame is real time.
     #[tokio::test(start_paused = true)]
     async fn frames_are_sent_at_real_time_cadence_despite_work() {
-        let start = tokio::time::Instant::now();
-        let mut pacer = FramePacer::new(Duration::from_millis(20));
-        let mut sent = 0u32;
-        while tokio::time::Instant::now() - start < Duration::from_secs(10) {
-            pacer.wait().await;
-            tokio::time::sleep(Duration::from_millis(5)).await; // the work
-            sent += 1;
+        for work_ms in [5u64, 19, 20] {
+            let start = tokio::time::Instant::now();
+            let mut pacer = FramePacer::new(Duration::from_millis(20));
+            let mut sent = 0u32;
+            while tokio::time::Instant::now() - start < Duration::from_secs(10) {
+                pacer.wait().await;
+                tokio::time::sleep(Duration::from_millis(work_ms)).await; // the work
+                sent += 1;
+            }
+            assert!(
+                (499..=501).contains(&sent),
+                "{work_ms} ms of work: sent {sent} frames in 10 s"
+            );
         }
-        assert!((499..=501).contains(&sent), "sent {sent} frames in 10 s");
     }
 
     /// A long stall is skipped, not repaid in a burst of back-to-back packets.
