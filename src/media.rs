@@ -79,7 +79,13 @@ pub struct MobileMediaSession {
     /// Receive-side loss and jitter, fed by the RX thread.
     rx_quality: Arc<Mutex<crate::quality::RxQuality>>,
     /// (when, sent, received) samples for the per-second rates.
-    rate_samples: Mutex<std::collections::VecDeque<(std::time::Instant, u64, u64)>>,
+    rate_samples: Mutex<std::collections::VecDeque<(std::time::Instant, [u64; 3])>>,
+    /// (when, process CPU microseconds) samples, only from reads that
+    /// succeeded: a failed read is skipped, never stored as zero.
+    cpu_samples: Mutex<std::collections::VecDeque<(std::time::Instant, [u64; 1])>>,
+    /// Send slots the TX thread woke for `LATE_SEND` or more after they
+    /// were due.
+    late_sends: Arc<AtomicU64>,
     // Audio levels (RMS * 1000, stored as u64 for atomic access)
     rx_level: Arc<AtomicU64>,
     tx_level: Arc<AtomicU64>,
@@ -305,39 +311,57 @@ impl Rebinder {
 const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 const RATE_MIN_SPAN: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Record (now, sent, received) and return the rates against the oldest
-/// sample in the window.
-fn rate_from_samples(
-    samples: &mut std::collections::VecDeque<(std::time::Instant, u64, u64)>,
+/// Record `values` (cumulative counters) at `now` and return each one's
+/// rate per second against the oldest sample in the window: `None` until
+/// the window spans at least a second.
+fn rate_from_samples<const N: usize>(
+    samples: &mut std::collections::VecDeque<(std::time::Instant, [u64; N])>,
     now: std::time::Instant,
-    sent: u64,
-    received: u64,
-) -> (Option<f64>, Option<f64>) {
+    values: [u64; N],
+) -> Option<[f64; N]> {
     while samples
         .front()
-        .is_some_and(|(at, _, _)| now.saturating_duration_since(*at) > RATE_WINDOW)
+        .is_some_and(|(at, _)| now.saturating_duration_since(*at) > RATE_WINDOW)
     {
         samples.pop_front();
     }
-    let rates = samples.front().and_then(|(at, s, r)| {
+    let rates = samples.front().and_then(|(at, old)| {
         let span = now.saturating_duration_since(*at);
         (span >= RATE_MIN_SPAN).then(|| {
             let secs = span.as_secs_f64();
-            (
-                sent.saturating_sub(*s) as f64 / secs,
-                received.saturating_sub(*r) as f64 / secs,
-            )
+            std::array::from_fn(|i| values[i].saturating_sub(old[i]) as f64 / secs)
         })
     });
     // Keep at most one sample per 250 ms, so many readers do not grow it.
-    let fresh = samples.back().is_none_or(|(at, _, _)| {
+    let fresh = samples.back().is_none_or(|(at, _)| {
         now.saturating_duration_since(*at) >= std::time::Duration::from_millis(250)
     });
     if fresh {
-        samples.push_back((now, sent, received));
+        samples.push_back((now, values));
     }
-    (rates.map(|r| r.0), rates.map(|r| r.1))
+    rates
 }
+
+/// CPU time this process has used, user and system, in microseconds.
+fn process_cpu_us() -> Option<u64> {
+    // SAFETY: getrusage only writes the struct we pass it.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return None;
+    }
+    let us = |t: libc::timeval| {
+        u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(t.tv_usec).unwrap_or(0)
+    };
+    Some(us(usage.ru_utime) + us(usage.ru_stime))
+}
+
+/// A send slot missed by this much means the phone could not run the send
+/// thread on time: the device is busy (or throttled), not the network.
+const LATE_SEND: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Late send slots per second, over the rate window, from which the device
+/// counts as too busy for clean audio (one frame in fifty).
+const HEAVY_LOAD_LATE_PER_SECOND: f64 = 1.0;
 
 /// A session's place in a local conference: the mixer and the leg index.
 type ConferenceSlot = Arc<Mutex<Option<(Arc<Conference>, usize)>>>;
@@ -379,6 +403,8 @@ impl MobileMediaSession {
                 std::time::Instant::now(),
             ))),
             rate_samples: Mutex::new(std::collections::VecDeque::new()),
+            cpu_samples: Mutex::new(std::collections::VecDeque::new()),
+            late_sends: Arc::new(AtomicU64::new(0)),
             rx_level: Arc::new(AtomicU64::new(0)),
             tx_level: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "ai")]
@@ -699,6 +725,7 @@ impl MobileMediaSession {
             let pt = codec.payload_type();
             let pkts_tx = self.packets_sent.clone();
             let fallbacks_tx = self.capture_fallbacks.clone();
+            let late_sends_tx = Arc::clone(&self.late_sends);
             let bytes_tx = self.bytes_sent.clone();
             let tx_level = self.tx_level.clone();
             #[cfg(feature = "ai")]
@@ -724,13 +751,16 @@ impl MobileMediaSession {
                     };
 
                     let mut pacer = FramePacer::new(std::time::Duration::from_millis(20));
+                    let late_sends = Arc::clone(&late_sends_tx);
 
                     log::info!("RTP TX thread started, ssrc={}, pt={}", ssrc, pt);
 
                     while running.load(Ordering::Relaxed) {
                         // Wait for this frame's slot on a fixed 20 ms grid, not
                         // 20 ms after the last frame was finished (see FramePacer).
-                        pacer.wait().await;
+                        if pacer.wait().await >= LATE_SEND {
+                            late_sends.fetch_add(1, Ordering::Relaxed);
+                        }
 
                         let remote = *remote_addr
                             .lock()
@@ -1050,7 +1080,21 @@ impl MobileMediaSession {
         let now = std::time::Instant::now();
         let sent = self.packets_sent.load(Ordering::Relaxed);
         let received = self.packets_received.load(Ordering::Relaxed);
-        let (sent_per_second, received_per_second) = self.rates(now, sent, received);
+        let late_sends = self.late_sends.load(Ordering::Relaxed);
+        let rates = rate_from_samples(
+            &mut locked(&self.rate_samples),
+            now,
+            [sent, received, late_sends],
+        );
+        let sent_per_second = rates.map(|r| r[0]);
+        let received_per_second = rates.map(|r| r[1]);
+        let heavy_load = rates.is_some_and(|r| r[2] >= HEAVY_LOAD_LATE_PER_SECOND);
+        // CPU microseconds per second, as a percentage of one core. A failed
+        // read adds no sample, so it cannot make the next rate look huge.
+        let cpu_percent = process_cpu_us().and_then(|cpu_us| {
+            rate_from_samples(&mut locked(&self.cpu_samples), now, [cpu_us])
+                .map(|[per_second]| per_second / 10_000.0)
+        });
         let rx = locked(&self.rx_quality).snapshot(now);
         let codec = self.codec();
         let on_hold = self.on_hold.load(Ordering::Relaxed);
@@ -1080,20 +1124,10 @@ impl MobileMediaSession {
             local_port: self.local_port(),
             mos,
             quality,
+            late_sends,
+            cpu_percent,
+            heavy_load,
         }
-    }
-
-    /// Packets sent and received per second over the last few seconds,
-    /// measured between reads of the stats: null until two reads at least
-    /// a second apart.
-    fn rates(
-        &self,
-        now: std::time::Instant,
-        sent: u64,
-        received: u64,
-    ) -> (Option<f64>, Option<f64>) {
-        let mut samples = locked(&self.rate_samples);
-        rate_from_samples(&mut samples, now, sent, received)
     }
 
     /// Get current RX audio level (RMS * 1000).
@@ -2187,13 +2221,29 @@ impl FramePacer {
     }
 
     /// Sleep until the next frame is due, then schedule the one after it.
-    async fn wait(&mut self) {
-        tokio::time::sleep_until(self.next).await;
+    ///
+    /// Returns how late the wake-up was: only the scheduler's overshoot
+    /// past a slot this call actually slept for. When the loop arrives
+    /// already at or past its slot, it is zero: that lateness was set by
+    /// the previous frame's work, above all an Android `AudioRecord.read`
+    /// that blocks at the microphone's pace (40 ms HAL chunks, or a mic
+    /// clock a little slower than ours), which says nothing about how busy
+    /// the phone is.
+    async fn wait(&mut self) -> std::time::Duration {
+        let due = self.next;
+        let entered = tokio::time::Instant::now();
+        tokio::time::sleep_until(due).await;
+        let late = if entered >= due {
+            std::time::Duration::ZERO
+        } else {
+            tokio::time::Instant::now().saturating_duration_since(due)
+        };
         self.next += self.period;
         let now = tokio::time::Instant::now();
         if now > self.next + self.period * Self::MAX_LAG_PERIODS {
             self.next = now + self.period;
         }
+        late
     }
 }
 
@@ -2224,7 +2274,7 @@ async fn capture_frame(
     if captured.is_empty() {
         let n = fallbacks.fetch_add(1, Ordering::Relaxed) + 1;
         // Never per frame: a dead microphone would log 50 lines a second.
-        if n == 1 || n % 250 == 0 {
+        if n == 1 || n.is_multiple_of(250) {
             log::warn!("microphone had no frame ready; sent silence ({n} so far)");
         }
     }
@@ -2235,6 +2285,95 @@ async fn capture_frame(
 mod pacing_tests {
     use super::*;
     use std::time::Duration;
+
+    /// A wake-up that the system runs after its slot reports how late it
+    /// was, so the stats can tell a busy phone from a bad network.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_wake_up_reports_its_lateness() {
+        let mut pacer = FramePacer::new(Duration::from_millis(20));
+        assert_eq!(pacer.wait().await, Duration::ZERO);
+        // The pacer sleeps for the 40 ms slot, but the busy phone does not
+        // run the thread until 55 ms: at 39 ms the clock jumps 16 ms.
+        let stall = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(19)).await;
+            tokio::time::advance(Duration::from_millis(16)).await;
+        });
+        let late = pacer.wait().await;
+        stall.await.unwrap();
+        assert_eq!(late, Duration::from_millis(15));
+        assert!(late >= LATE_SEND);
+        // Back on the grid.
+        assert_eq!(pacer.wait().await, Duration::ZERO);
+    }
+
+    /// The loop reaching its slot late because the previous frame's work
+    /// ran past it is not a late wake-up.
+    #[tokio::test(start_paused = true)]
+    async fn arriving_after_the_slot_is_not_a_late_wake_up() {
+        let mut pacer = FramePacer::new(Duration::from_millis(20));
+        assert_eq!(pacer.wait().await, Duration::ZERO);
+        tokio::time::sleep(Duration::from_millis(35)).await; // the work
+        assert_eq!(pacer.wait().await, Duration::ZERO);
+    }
+
+    /// An Android microphone: `AudioRecord.read` blocks until the HAL has a
+    /// frame. A read returns `ready` after the call (a slow mic clock), or
+    /// the HAL hands over `chunk`-long buffers, so one read blocks for the
+    /// whole chunk and the next returns at once. The block is modeled as a
+    /// sleep, since a paused clock only moves when a task waits.
+    struct BlockingMic {
+        next_ready: tokio::time::Instant,
+        read_takes: Duration,
+        chunk: Duration,
+        buffered: Duration,
+    }
+    impl BlockingMic {
+        async fn read(&mut self) {
+            if self.chunk > Duration::ZERO {
+                if self.buffered < Duration::from_millis(20) {
+                    self.next_ready += self.chunk;
+                    tokio::time::sleep_until(self.next_ready).await;
+                    self.buffered += self.chunk;
+                }
+                self.buffered -= Duration::from_millis(20);
+            } else {
+                tokio::time::sleep(self.read_takes).await;
+            }
+        }
+    }
+
+    /// A blocking microphone that returns 25-40 ms after each read, or in
+    /// 40 ms chunks, sets the loop's pace; on an idle phone that must not
+    /// count a single late send.
+    #[tokio::test(start_paused = true)]
+    async fn a_blocking_microphone_is_not_counted_as_late_sends() {
+        let mics = [
+            (Duration::from_millis(25), Duration::ZERO),
+            (Duration::from_millis(32), Duration::ZERO),
+            (Duration::from_millis(40), Duration::ZERO),
+            (Duration::ZERO, Duration::from_millis(40)),
+        ];
+        for (read_takes, chunk) in mics {
+            let start = tokio::time::Instant::now();
+            let mut mic = BlockingMic {
+                next_ready: start,
+                read_takes,
+                chunk,
+                buffered: Duration::ZERO,
+            };
+            let mut pacer = FramePacer::new(Duration::from_millis(20));
+            let (mut frames, mut late_sends) = (0u32, 0u32);
+            while tokio::time::Instant::now() - start < Duration::from_secs(10) {
+                if pacer.wait().await >= LATE_SEND {
+                    late_sends += 1;
+                }
+                mic.read().await;
+                frames += 1;
+            }
+            assert!(frames > 200, "{read_takes:?}/{chunk:?}: {frames} frames");
+            assert_eq!(late_sends, 0, "{read_takes:?}/{chunk:?}: {frames} frames");
+        }
+    }
 
     /// Capture, encode and send take time (5 ms: encode and send; 20 ms: an
     /// Android `AudioRecord.read` that blocks for a whole frame). Ten virtual
@@ -2668,6 +2807,7 @@ mod call_stats_tests {
         assert!(s.received_per_second.expect("rx rate") > 10.0);
         // Every frame sent so far was silence for want of a mic frame.
         assert!(s.mic_gaps > 10, "{}", s.mic_gaps);
+        assert!(s.cpu_percent.is_some(), "no CPU figure after a second");
         assert!(
             s.mic_gaps <= s.packets_sent + 1,
             "{} > {}",
@@ -2689,25 +2829,29 @@ mod call_stats_tests {
     fn rates_need_a_second_and_forget_old_samples() {
         let mut samples = std::collections::VecDeque::new();
         let t0 = Instant::now();
-        assert_eq!(rate_from_samples(&mut samples, t0, 0, 0), (None, None));
+        assert_eq!(rate_from_samples(&mut samples, t0, [0, 0]), None);
         let half = t0 + Duration::from_millis(500);
-        assert_eq!(rate_from_samples(&mut samples, half, 25, 25), (None, None));
-        let (tx, rx) = rate_from_samples(&mut samples, t0 + Duration::from_secs(2), 82, 100);
-        assert!((tx.unwrap() - 41.0).abs() < 1e-9);
-        assert!((rx.unwrap() - 50.0).abs() < 1e-9);
+        assert_eq!(rate_from_samples(&mut samples, half, [25, 25]), None);
+        let [tx, rx] =
+            rate_from_samples(&mut samples, t0 + Duration::from_secs(2), [82, 100]).unwrap();
+        assert!((tx - 41.0).abs() < 1e-9);
+        assert!((rx - 50.0).abs() < 1e-9);
         // Ten seconds on, only the last five count.
         for i in 3..=12u64 {
             rate_from_samples(
                 &mut samples,
                 t0 + Duration::from_secs(i),
-                82 + (i - 2) * 50,
-                0,
+                [82 + (i - 2) * 50, 0],
             );
         }
         assert!(samples.len() <= 6, "{}", samples.len());
-        let (tx, _) =
-            rate_from_samples(&mut samples, t0 + Duration::from_secs(13), 82 + 11 * 50, 0);
-        assert!((tx.unwrap() - 50.0).abs() < 1e-9);
+        let [tx, _] = rate_from_samples(
+            &mut samples,
+            t0 + Duration::from_secs(13),
+            [82 + 11 * 50, 0],
+        )
+        .unwrap();
+        assert!((tx - 50.0).abs() < 1e-9);
     }
 
     #[test]
@@ -2715,9 +2859,20 @@ mod call_stats_tests {
         let mut samples = std::collections::VecDeque::new();
         let t0 = Instant::now();
         for i in 0..1000u32 {
-            rate_from_samples(&mut samples, t0 + Duration::from_millis(u64::from(i)), 0, 0);
+            rate_from_samples(&mut samples, t0 + Duration::from_millis(u64::from(i)), [0]);
         }
         assert!(samples.len() <= 5, "{}", samples.len());
+    }
+
+    #[test]
+    fn process_cpu_time_is_read_and_grows() {
+        let before = process_cpu_us().expect("getrusage");
+        let mut x = 0u64;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(50) {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+        }
+        assert!(process_cpu_us().expect("getrusage") > before);
     }
 }
 

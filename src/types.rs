@@ -286,6 +286,9 @@ pub struct CallStats {
     pub local_port: u16,
     pub mos: Option<f64>,
     pub quality: CallQuality,
+    pub late_sends: u64,
+    pub cpu_percent: Option<f64>,
+    pub heavy_load: bool,
 }
 
 /// Push notification payload.
