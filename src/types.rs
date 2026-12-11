@@ -250,6 +250,44 @@ pub struct MediaStats {
     pub rtt_ms: f64,
 }
 
+/// The good/fair/poor rating of a call's audio, from its estimated MOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallQuality {
+    /// On hold, or too little audio yet to judge.
+    Unknown,
+    Good,
+    Fair,
+    Poor,
+}
+
+/// Live quality figures of one call; see `call_stats` in the UDL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallStats {
+    pub call_id: String,
+    pub codec: String,
+    pub clock_rate: u32,
+    pub encrypted: bool,
+    pub on_hold: bool,
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub packets_expected: u64,
+    pub packets_lost: u64,
+    pub loss_percent: f64,
+    pub recent_loss_percent: f64,
+    pub jitter_ms: f64,
+    pub sent_per_second: Option<f64>,
+    pub received_per_second: Option<f64>,
+    pub mic_gaps: u64,
+    pub ms_since_last_packet: Option<u64>,
+    pub rtt_ms: Option<f64>,
+    pub remote_address: String,
+    pub local_port: u16,
+    pub mos: Option<f64>,
+    pub quality: CallQuality,
+}
+
 /// Push notification payload.
 #[derive(Debug, Clone)]
 pub struct PushCallPayload {

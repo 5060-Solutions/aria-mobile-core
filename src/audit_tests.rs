@@ -107,6 +107,7 @@ fn a_poisoned_lock_does_not_brick_the_engine() {
     assert!(engine.get_calls().is_empty());
     assert!(engine.get_active_call().is_none());
     assert!(engine.get_media_stats("nope".into()).is_none());
+    assert!(engine.call_stats("nope".into()).is_none());
     assert_eq!(engine.get_rx_audio_level("nope".into()), 0.0);
     assert_eq!(engine.get_tx_audio_level("nope".into()), 0.0);
     engine.set_codec_preferences(vec![AudioCodec::Pcmu]);

@@ -169,6 +169,19 @@ Push stays the incoming path in every case. The gateway keeps the SIP registrati
 
 `CallInfo.codec` carries the negotiated codec's SDP name (`PCMU`, `PCMA`, `opus`, `G729`) once the call has media.
 
+## Call stats
+
+`call_stats(call_id)` returns live quality figures for a call with media, for an in-call stats view; read it about once a second while the view is open. Everything is measured on the phone, from the RTP it sends and receives:
+
+- codec and RTP clock rate, SRTP on or off, hold, the media address (`remote_address`, the PBX relay from the SDP answer) and the local RTP port;
+- packets and bytes sent and received, and packets sent and received per second over the last few seconds (50 is real time for 20 ms frames; null until two reads a second apart);
+- incoming loss from the far end's sequence numbers (RFC 3550 A.1/A.3), over the whole call and over about the last 10 s, not counting time on hold or a restarted stream (new SSRC);
+- incoming interarrival jitter (RFC 3550 A.8), and the time since the last incoming packet;
+- mic gaps: 20 ms frames sent as silence because the microphone had no frame ready in time;
+- an estimated MOS from the simplified ITU-T G.107 E-model (codec impairment and loss robustness from G.113, recent loss, jitter, 20 ms packetization), with a `quality` of `Good` (MOS 4.0 and up), `Fair` (3.6 and up), `Poor`, or `Unknown` (on hold, or under a second of audio). A live, unheld call that has had no incoming audio at all 3 s in is `Poor`; one whose audio stopped for 3 s or more is `Unknown` (the far end may have paused sending: its hold, silence suppression), and `ms_since_last_packet` tells the app how long. A forward sequence jump larger than the elapsed time allows is a restarted stream, not loss. Every codec is rated with G.113's no-PLC loss robustness, since this path conceals nothing.
+
+Not available: the mobile media path neither sends nor reads RTCP, so there is no round-trip time (`rtt_ms` is always null, and the MOS counts network delay as zero) and nothing about how the far end received our audio. There is no jitter buffer or packet-loss concealment on this path, so there are no buffer or concealment figures either.
+
 ## Media encryption
 
 Call audio is SDES-SRTP (RFC 4568, `AES_CM_128_HMAC_SHA1_80`, the one suite rtp-engine implements) between the phone and the PBX's media relay. The keys travel in the SDP: phone to gateway over HTTPS, and gateway to PBX in SIP. They are protected on that SIP hop only when the gateway reaches the PBX over TLS (`sip_transport = tls`). The gateway carries the SDP and the RTP unchanged.
@@ -329,7 +342,7 @@ Apps can be fully event-driven: install a `MobileEventHandler` with `set_event_h
 
 **Not carried by events.** `duration_secs` is not maintained by the core, so time calls from the `Connected` event.
 
-**Other callbacks.** `on_registration_changed` reports `"registered"` after `register_device` or `update_push_token` succeeds and `"unregistered"` after `unregister_device`, and the network-change statuses described under "Network changes". `on_auth_required` is described below. `on_error` fires with context `"hangup"` when a call has ended locally but the gateway did not confirm hanging it up, even after one retry on the call's own gateway instance. A 404 is the usual cause: the gateway does not know the call, because it lost it or was asked with the wrong token. The message names the call_id, and the other party may still be connected. `on_media_stats` is not currently emitted; read `get_media_stats` when stats are needed.
+**Other callbacks.** `on_registration_changed` reports `"registered"` after `register_device` or `update_push_token` succeeds and `"unregistered"` after `unregister_device`, and the network-change statuses described under "Network changes". `on_auth_required` is described below. `on_error` fires with context `"hangup"` when a call has ended locally but the gateway did not confirm hanging it up, even after one retry on the call's own gateway instance. A 404 is the usual cause: the gateway does not know the call, because it lost it or was asked with the wrong token. The message names the call_id, and the other party may still be connected. `on_media_stats` is not currently emitted; read `get_media_stats` or `call_stats` when stats are needed.
 
 **Hangup never blocks.** `hangup` tears the call down locally, queues `Ended` and returns. The gateway hangup, bounded by a 5 s timeout, or the cancel for a ringing call runs in the background. `hangup` throws `AuthenticationError` only when there is no gateway token at all, after ending the call locally and without sending anything.
 

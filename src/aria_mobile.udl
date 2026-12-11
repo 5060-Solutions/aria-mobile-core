@@ -236,6 +236,76 @@ dictionary MediaStats {
     f64 rtt_ms;
 };
 
+/// The good/fair/poor rating of a call's audio, from its estimated MOS
+/// (good at 4.0 and above, fair from 3.6, poor below).
+enum CallQuality {
+    /// On hold, less than a second of audio so far, or the far end has
+    /// paused sending for 3 s or more (its hold, silence suppression):
+    /// nothing to judge.
+    "Unknown",
+    "Good",
+    "Fair",
+    /// Also when no audio at all has arrived 3 s into a live, unheld call.
+    "Poor",
+};
+
+/// Live quality figures of one call, for an in-call stats view
+/// (`call_stats`). Everything is measured on this phone from the RTP it
+/// sends and receives. Nothing the far end measured is known: the mobile
+/// media path neither sends nor reads RTCP, so there is no round-trip time
+/// and no loss or jitter of our audio as the far end received it.
+dictionary CallStats {
+    string call_id;
+    /// SDP name: `PCMU`, `PCMA`, `opus`, `G729`.
+    string codec;
+    /// The codec's RTP clock rate in Hz (8000, or 48000 for Opus).
+    u32 clock_rate;
+    /// SRTP is in use, as negotiated (same as `call_is_encrypted`).
+    boolean encrypted;
+    boolean on_hold;
+    /// RTP packets sent and received, and their bytes, since media started.
+    /// `packets_received` counts every packet from the far end's address,
+    /// including those skipped on hold and any that failed SRTP
+    /// authentication, so it is not comparable with `packets_expected`.
+    u64 packets_sent;
+    u64 packets_received;
+    u64 bytes_sent;
+    u64 bytes_received;
+    /// Incoming packets expected from the far end's sequence numbers, and
+    /// how many of them never arrived (RFC 3550 A.3). Time on hold and a
+    /// restarted stream (new SSRC) are not counted as loss.
+    u64 packets_expected;
+    u64 packets_lost;
+    /// Incoming loss over the whole call, and over the last 10 s or so.
+    f64 loss_percent;
+    f64 recent_loss_percent;
+    /// Incoming interarrival jitter (RFC 3550 A.8), in milliseconds.
+    f64 jitter_ms;
+    /// Packets sent and received per second over the last few seconds (50
+    /// is real time for 20 ms frames), measured between calls to
+    /// `call_stats`: null until two reads at least a second apart.
+    f64? sent_per_second;
+    f64? received_per_second;
+    /// 20 ms frames sent as silence because the microphone had no frame
+    /// ready in time (`on_capture_audio` returned empty). Zero on a healthy
+    /// call; compare with `packets_sent`.
+    u64 mic_gaps;
+    /// Milliseconds since the last incoming packet; null before the first.
+    u64? ms_since_last_packet;
+    /// Round-trip time. Always null for now: no RTCP on this path.
+    f64? rtt_ms;
+    /// Where media is sent (`ip:port`, the PBX media relay from the SDP
+    /// answer), and the local RTP port.
+    string remote_address;
+    u16 local_port;
+    /// Estimated MOS, 1.0 to 4.5 (simplified ITU-T G.107 E-model from the
+    /// codec, recent loss and jitter; network delay counts as zero while
+    /// `rtt_ms` is unknown). Null when `quality` is `Unknown`, or `Poor`
+    /// because no audio has arrived at all.
+    f64? mos;
+    CallQuality quality;
+};
+
 /// Push notification payload (parsed from APNs/FCM data).
 dictionary PushCallPayload {
     string call_token;
@@ -581,6 +651,11 @@ interface AriaMobileEngine {
     MediaStats? get_media_stats(string call_id);
 
     // ── Audio ──────────────────────────────────────────────────────
+
+    /// Live quality figures of a call with media (connected or held), for
+    /// an in-call stats view; null for an unknown call or one with no media
+    /// yet. Cheap: read it about once a second while the view is open.
+    CallStats? call_stats(string call_id);
 
     /// Get RX audio level for a call (0.0 = silence).
     f32 get_rx_audio_level(string call_id);
