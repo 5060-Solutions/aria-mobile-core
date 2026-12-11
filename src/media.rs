@@ -569,7 +569,7 @@ impl MobileMediaSession {
 
                         if on_hold.load(Ordering::Relaxed) {
                             // What goes unread while held is not loss.
-                            locked(&rx_quality).pause();
+                            locked(&rx_quality).pause(std::time::Instant::now());
                             continue;
                         }
 

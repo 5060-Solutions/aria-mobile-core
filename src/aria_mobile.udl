@@ -239,11 +239,13 @@ dictionary MediaStats {
 /// The good/fair/poor rating of a call's audio, from its estimated MOS
 /// (good at 4.0 and above, fair from 3.6, poor below).
 enum CallQuality {
-    /// On hold, or less than a second of audio so far: nothing to judge.
+    /// On hold, less than a second of audio so far, or the far end has
+    /// paused sending for 3 s or more (its hold, silence suppression):
+    /// nothing to judge.
     "Unknown",
     "Good",
     "Fair",
-    /// Also when no audio has arrived for 3 s on a live, unheld call.
+    /// Also when no audio at all has arrived 3 s into a live, unheld call.
     "Poor",
 };
 
@@ -262,6 +264,9 @@ dictionary CallStats {
     boolean encrypted;
     boolean on_hold;
     /// RTP packets sent and received, and their bytes, since media started.
+    /// `packets_received` counts every packet from the far end's address,
+    /// including those skipped on hold and any that failed SRTP
+    /// authentication, so it is not comparable with `packets_expected`.
     u64 packets_sent;
     u64 packets_received;
     u64 bytes_sent;
@@ -296,7 +301,7 @@ dictionary CallStats {
     /// Estimated MOS, 1.0 to 4.5 (simplified ITU-T G.107 E-model from the
     /// codec, recent loss and jitter; network delay counts as zero while
     /// `rtt_ms` is unknown). Null when `quality` is `Unknown`, or `Poor`
-    /// because audio stopped arriving.
+    /// because no audio has arrived at all.
     f64? mos;
     CallQuality quality;
 };

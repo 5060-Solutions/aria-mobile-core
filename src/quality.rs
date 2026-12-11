@@ -28,8 +28,11 @@ const RECENT_WINDOW: Duration = Duration::from_secs(10);
 /// little to judge the call by.
 const MIN_PACKETS_FOR_MOS: u64 = 50;
 
-/// No audio for this long on a live, unheld call is reported as poor.
+/// No audio at all this long into a live, unheld call is reported as poor.
 const SILENCE_IS_POOR: Duration = Duration::from_secs(3);
+
+/// The packet interval this media path uses (20 ms frames, every codec).
+const FRAME_MS: u64 = 20;
 
 /// The receive-side tracker of one media session, fed by its RX thread.
 #[derive(Debug)]
@@ -114,28 +117,40 @@ impl RxQuality {
         }
     }
 
-    /// The call went on hold: the RX loop stops reading packets, so the
-    /// sequence numbers it skips are not loss. The next packet starts a new
-    /// segment.
-    pub fn pause(&mut self) {
+    /// The call is on hold (called for each packet skipped): the RX loop
+    /// stops reading packets, so the sequence numbers it skips are not loss.
+    /// The next packet read starts a new segment, and the recent-loss window
+    /// starts afresh.
+    pub fn pause(&mut self, now: Instant) {
         self.resync = true;
+        self.last_arrival = Some(now);
+        self.checkpoints.clear();
+        self.prev_transit = None;
     }
 
     /// One packet that authenticated and parsed. `audio` is false for a
     /// telephone-event packet: it counts for loss (same sequence space) but
     /// not for jitter, since its timestamp stays put for the whole digit.
     pub fn on_packet(&mut self, ssrc: u32, seq: u16, timestamp: u32, audio: bool, now: Instant) {
-        let gap = self
+        let since_last = self
             .last_arrival
-            .is_some_and(|last| now.saturating_duration_since(last) > JITTER_RESET_GAP);
+            .map(|last| now.saturating_duration_since(last));
+        let gap = since_last.is_some_and(|d| d > JITTER_RESET_GAP);
         self.last_arrival = Some(now);
+        // The most packets that can have gone missing since the last one
+        // arrived: twice what the elapsed time allows, plus some slack for
+        // a delayed burst. A bigger forward jump is the far end restarting
+        // or switching source under the same SSRC (a relay re-bridging, a
+        // stray packet), not loss.
+        let plausible_gap =
+            since_last.map_or(0, |d| d.as_millis() as u64 * 2 / FRAME_MS + 10) as i32;
 
         let restart = match &self.segment {
             None => true,
             Some(s) if self.resync || s.ssrc != ssrc => true,
             Some(s) => {
                 let delta = i32::from(seq.wrapping_sub(s.max as u16) as i16);
-                !(-MAX_MISORDER..=MAX_DROPOUT).contains(&delta)
+                !(-MAX_MISORDER..=MAX_DROPOUT).contains(&delta) || delta - 1 > plausible_gap
             }
         };
         if restart {
@@ -243,22 +258,25 @@ impl RxQuality {
 /// Equipment impairment `Ie` and packet-loss robustness `Bpl` of a codec
 /// (ITU-T G.113 Appendix I where it has an entry).
 ///
-/// G.711 uses the "random loss, no PLC" robustness, because this media path
-/// plays no concealment for a lost frame: the gap is simply missing. Opus
-/// has no G.113 entry; it is given G.711's quality and a middling robustness,
-/// an assumption rather than a published figure.
+/// Every codec gets G.113's "random loss, no PLC" robustness (`Bpl` 4.3),
+/// because this media path never tells a decoder a frame is missing: the gap
+/// is simply not played, whatever concealment the codec could have done.
+/// G.729's `Ie` is G.113's 11. Opus has no G.113 entry; it is given G.711's
+/// quality, an assumption rather than a published figure.
 fn codec_impairment(codec: AudioCodec) -> (f64, f64) {
+    const NO_PLC_BPL: f64 = 4.3;
     match codec {
-        AudioCodec::Pcmu | AudioCodec::Pcma => (0.0, 4.3),
-        AudioCodec::G729 => (11.0, 19.0),
-        AudioCodec::Opus => (0.0, 10.0),
+        AudioCodec::Pcmu | AudioCodec::Pcma | AudioCodec::Opus => (0.0, NO_PLC_BPL),
+        AudioCodec::G729 => (11.0, NO_PLC_BPL),
     }
 }
 
-/// Estimated MOS (1.0 to 4.5) from the simplified E-model of ITU-T G.107
-/// (Cole and Rosenbluth): `R = 93.2 - Id - Ie_eff`, with the effective
-/// one-way delay taken as `rtt/2 + 2 * jitter + 20 ms` of packetization and
-/// `Ie_eff = Ie + (95 - Ie) * loss / (loss + Bpl)`.
+/// Estimated MOS (1.0 to 4.5) from a simplified ITU-T G.107 E-model:
+/// `R = 93.2 - Id - Ie_eff` (93.2 is G.107's default R with no impairments),
+/// `Id` from the one-way delay by Cole and Rosenbluth's fit, and
+/// `Ie_eff = Ie + (95 - Ie) * loss / (loss + Bpl)` (random loss). The one-way
+/// delay is taken as `rtt/2 + 20 ms` of packetization plus `2 * jitter`, a
+/// common rule of thumb (not from G.107) for what absorbing jitter costs.
 ///
 /// With `rtt_ms` unknown, network delay counts as zero, so the estimate is
 /// optimistic on a long path.
@@ -303,8 +321,10 @@ pub fn rate(mos: f64) -> CallQuality {
     }
 }
 
-/// The MOS and rating of a call from its receive snapshot. No MOS while held
-/// or before a second of audio; poor when audio has stopped arriving.
+/// The MOS and rating of a call from its receive snapshot. No MOS while held,
+/// before a second of audio, or while the far end has paused sending
+/// (its hold, silence suppression, DTX): unknown, not poor, since that is not
+/// a bad network. Poor when no audio at all has arrived 3 s into the call.
 pub fn assess(
     codec: AudioCodec,
     rx: &RxSnapshot,
@@ -314,9 +334,11 @@ pub fn assess(
     if on_hold {
         return (None, CallQuality::Unknown);
     }
-    let silent_ms = rx.ms_since_last_packet.unwrap_or(rx.ms_since_start);
-    if silent_ms >= SILENCE_IS_POOR.as_millis() as u64 {
-        return (None, CallQuality::Poor);
+    let silence = SILENCE_IS_POOR.as_millis() as u64;
+    match rx.ms_since_last_packet {
+        None if rx.ms_since_start >= silence => return (None, CallQuality::Poor),
+        Some(ms) if ms >= silence => return (None, CallQuality::Unknown),
+        _ => {}
     }
     // Rate on the last few seconds once there are enough of them, so a bad
     // patch early on does not color the rest of the call.
@@ -414,11 +436,58 @@ mod tests {
         let t0 = Instant::now();
         let mut q = RxQuality::new(8000, t0);
         let t = feed(&mut q, t0, 0, 100, &[]);
-        q.pause();
+        q.pause(t);
         // 500 packets went by unread while held.
         let t = feed(&mut q, t + Duration::from_secs(10), 600, 100, &[]);
         let s = q.snapshot(t);
         assert_eq!((s.packets_expected, s.packets_lost), (200, 0));
+    }
+
+    #[test]
+    fn a_stray_packet_far_ahead_is_not_loss() {
+        let t0 = Instant::now();
+        let mut q = RxQuality::new(8000, t0);
+        let t = feed(&mut q, t0, 100, 50, &[]);
+        // One packet 2000 ahead, 20 ms after the last, then the stream goes on.
+        q.on_packet(7, 2150, 2150 * 160, true, t);
+        let t = feed(&mut q, t + MS20, 150, 50, &[]);
+        let s = q.snapshot(t);
+        assert_eq!(s.packets_lost, 0, "{s:?}");
+    }
+
+    #[test]
+    fn a_source_switch_under_the_same_ssrc_is_not_loss() {
+        let t0 = Instant::now();
+        let mut q = RxQuality::new(8000, t0);
+        let t = feed(&mut q, t0, 0, 100, &[]);
+        // A relay re-bridges: same SSRC, sequence jumps by 1500 at once.
+        let t = feed(&mut q, t, 1600, 100, &[]);
+        let s = q.snapshot(t);
+        assert_eq!((s.packets_expected, s.packets_lost), (200, 0));
+    }
+
+    #[test]
+    fn a_long_outage_is_still_counted_as_loss() {
+        let t0 = Instant::now();
+        let mut q = RxQuality::new(8000, t0);
+        // 1000 packets in a row lost: 20 s of nothing, then the stream resumes.
+        let drop: Vec<u16> = (100..1100).collect();
+        let t = feed(&mut q, t0, 0, 1200, &drop);
+        let s = q.snapshot(t);
+        assert_eq!((s.packets_expected, s.packets_lost), (1200, 1000));
+    }
+
+    #[test]
+    fn resuming_from_hold_starts_the_recent_window_afresh() {
+        let t0 = Instant::now();
+        let mut q = RxQuality::new(8000, t0);
+        let bad: Vec<u16> = (0..500).filter(|i| i % 5 == 1).collect();
+        let t = feed(&mut q, t0, 0, 500, &bad);
+        let t = t + Duration::from_secs(30);
+        q.pause(t);
+        let s = q.snapshot(t);
+        assert_eq!(s.ms_since_last_packet, Some(0));
+        assert_eq!((s.recent_expected, s.recent_lost), (0, 0));
     }
 
     #[test]
@@ -576,16 +645,18 @@ mod tests {
     }
 
     #[test]
-    fn assess_is_poor_when_audio_stops() {
+    fn assess_is_poor_only_when_no_audio_ever_arrived() {
         let rx = RxSnapshot {
             packets_expected: 500,
             ms_since_last_packet: Some(4000),
             ms_since_start: 20_000,
             ..Default::default()
         };
+        // Audio flowed, then stopped: the far end paused (its hold, VAD),
+        // which says nothing about the network.
         assert_eq!(
             assess(AudioCodec::Pcmu, &rx, None, false),
-            (None, CallQuality::Poor)
+            (None, CallQuality::Unknown)
         );
         let never = RxSnapshot {
             ms_since_start: 5000,
