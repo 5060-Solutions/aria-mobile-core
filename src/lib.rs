@@ -5704,7 +5704,7 @@ mod tests {
     /// one hangup at the gateway.
     #[test]
     fn hangup_racing_the_answer_ends_the_call_exactly_once() {
-        use rand::Rng;
+        use rand::RngExt;
 
         // A cancel the gateway accepted; it then fails the call with 409.
         fn cancels_accepted(gw: &MockGateway) -> bool {
@@ -6324,7 +6324,7 @@ mod tests {
     /// dialed).
     #[test]
     fn hangup_at_any_point_ends_a_chosen_id_exactly_once() {
-        use rand::Rng;
+        use rand::RngExt;
 
         for round in 0..60 {
             let mut rng = rand::rng();

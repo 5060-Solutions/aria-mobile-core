@@ -30,11 +30,25 @@ if [ "$MODE" = "release" ]; then
 fi
 
 # Deployment targets (match aria-ios build-rust.sh); the C deps (aws-lc, opus)
-# read these through the cc crate.
-export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
-export IPHONESIMULATOR_DEPLOYMENT_TARGET="${IPHONESIMULATOR_DEPLOYMENT_TARGET:-$IPHONEOS_DEPLOYMENT_TARGET}"
-export WATCHOS_DEPLOYMENT_TARGET="${WATCHOS_DEPLOYMENT_TARGET:-26.0}"
-export WATCHOS_SIMULATOR_DEPLOYMENT_TARGET="${WATCHOS_SIMULATOR_DEPLOYMENT_TARGET:-$WATCHOS_DEPLOYMENT_TARGET}"
+# read these through the cc crate. Each slice sees only its own platform's
+# variables: clang refuses to compile at all when both IPHONEOS_ and
+# WATCHOS_DEPLOYMENT_TARGET are in the environment ("conflicting deployment
+# targets"), which is what the iOS and watchOS builds would otherwise share.
+IOS_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
+IOS_SIM_TARGET="${IPHONESIMULATOR_DEPLOYMENT_TARGET:-$IOS_TARGET}"
+WATCH_TARGET="${WATCHOS_DEPLOYMENT_TARGET:-26.0}"
+WATCH_SIM_TARGET="${WATCHOS_SIMULATOR_DEPLOYMENT_TARGET:-$WATCH_TARGET}"
+unset IPHONEOS_DEPLOYMENT_TARGET IPHONESIMULATOR_DEPLOYMENT_TARGET \
+    WATCHOS_DEPLOYMENT_TARGET WATCHOS_SIMULATOR_DEPLOYMENT_TARGET
+
+ios_env() {
+    env IPHONEOS_DEPLOYMENT_TARGET="$IOS_TARGET" \
+        IPHONESIMULATOR_DEPLOYMENT_TARGET="$IOS_SIM_TARGET" "$@"
+}
+watch_env() {
+    env WATCHOS_DEPLOYMENT_TARGET="$WATCH_TARGET" \
+        WATCHOS_SIMULATOR_DEPLOYMENT_TARGET="$WATCH_SIM_TARGET" "$@"
+}
 
 cd "$SCRIPT_DIR"
 
@@ -42,18 +56,18 @@ echo "=== Building aria-mobile-core for iOS ($MODE) ==="
 
 # Build device library
 echo "Building aarch64-apple-ios (device)..."
-cargo rustc $CARGO_FLAGS --target aarch64-apple-ios --lib --crate-type staticlib
+ios_env cargo rustc $CARGO_FLAGS --target aarch64-apple-ios --lib --crate-type staticlib
 
 # Build simulator library
 echo "Building aarch64-apple-ios-sim (simulator)..."
-cargo rustc $CARGO_FLAGS --target aarch64-apple-ios-sim --lib --crate-type staticlib
+ios_env cargo rustc $CARGO_FLAGS --target aarch64-apple-ios-sim --lib --crate-type staticlib
 
 # Build watchOS libraries (no `ai` features)
 echo "Building aarch64-apple-watchos (device)..."
-cargo rustc $CARGO_FLAGS --target aarch64-apple-watchos --lib --crate-type staticlib
+watch_env cargo rustc $CARGO_FLAGS --target aarch64-apple-watchos --lib --crate-type staticlib
 
 echo "Building aarch64-apple-watchos-sim (simulator)..."
-cargo rustc $CARGO_FLAGS --target aarch64-apple-watchos-sim --lib --crate-type staticlib
+watch_env cargo rustc $CARGO_FLAGS --target aarch64-apple-watchos-sim --lib --crate-type staticlib
 
 # Universal simulator lib (just arm64 sim for now)
 SIM_LIB="target/universal-ios-sim/$TARGET_DIR"
