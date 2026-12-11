@@ -280,15 +280,15 @@ pub struct CallStats {
     pub sent_per_second: Option<f64>,
     pub received_per_second: Option<f64>,
     pub mic_gaps: u64,
-    pub late_sends: u64,
-    pub cpu_percent: Option<f64>,
-    pub heavy_load: bool,
     pub ms_since_last_packet: Option<u64>,
     pub rtt_ms: Option<f64>,
     pub remote_address: String,
     pub local_port: u16,
     pub mos: Option<f64>,
     pub quality: CallQuality,
+    pub late_sends: u64,
+    pub cpu_percent: Option<f64>,
+    pub heavy_load: bool,
 }
 
 /// Push notification payload.
