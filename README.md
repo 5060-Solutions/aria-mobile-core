@@ -140,13 +140,17 @@ An engine constructed with an empty `api_key` has no token: methods that need th
 
 ## Network changes
 
-Call `notify_network_change()` on every network path change: Wi-Fi to cellular or back, a new IP address, connectivity regained, and when the app returns to the foreground. It returns at once and recovers in the background. A burst of changes is coalesced: one pass runs, then one more if changes arrived meanwhile.
+Call `notify_network_change()` on every network path change: Wi-Fi to cellular or back, a new IP address, connectivity regained, and when the app returns to the foreground. Call it on the first sign of a change, without debouncing: the core coalesces. It returns at once and recovers in the background. A burst of changes is coalesced: one registration pass runs, then one more if changes arrived meanwhile.
+
+Pooled gateway connections are dropped first: one opened over the old network can be dead without having been closed, and a request sent on it would wait out its whole timeout.
 
 1. **Live calls move first, at once.** For each connected call, held or not:
-   - The RTP socket is rebound on the interface that now routes.
-   - STUN on the new socket finds its public address. This takes at most 1.5 s; after that the interface address is used.
-   - Audio goes out from the new socket from the next 20 ms frame.
-   - The core sends the new SDP offer (`POST /v1/calls/{token}/media`) to the call's gateway instance, which re-INVITEs the PBX. The PBX's media relay then sends to and accepts from the new address. The PBX relay does this only from the release with the re-point on re-INVITE; with an older PBX, audio does not resume after a mid-call address change.
+   - A new RTP socket is bound on the interface that now routes and swapped in at once. Audio goes out from it from the next 20 ms frame.
+   - The core sends the new SDP offer, with the interface address, straight away (`POST /v1/calls/{token}/media`) to the call's gateway instance, which re-INVITEs the PBX. The PBX's media relay then sends to and accepts from the new address. The PBX relay does this only from the release with the re-point on re-INVITE; with an older PBX, audio does not resume after a mid-call address change.
+   - The request fails fast: a fresh connection each attempt (2 s to connect, 5 s in all), and a timeout, a transport error or a 409 (another update in progress) is retried, three attempts in all, 250 ms then 500 ms apart.
+   - STUN runs in parallel (up to 3 s), from a socket of its own. If the public address it finds differs from the interface address (NAT, CGNAT), a second re-offer carries it, on the same port. The public address is also kept for answering calls on this network.
+   - Each call's moves run one at a time, and a newer change supersedes a move still in progress: its request is abandoned and its answer never applied, so sockets are never swapped in out of order.
+   - An unheld call reports `on_media_recovering(call_id, true)` and plays the reconnecting beep until audio is back (see "Reconnecting cue" below).
 
    The call is never ended by this, whatever the outcome. A gateway without the route (404) or a PBX refusal is logged, and the call stays up.
 2. **The gateway SRV name is looked up again.**
@@ -166,6 +170,10 @@ Progress is reported through `on_registration_changed(device_id, status, error)`
 | `unregistered` | After `unregister_device` | |
 
 Push stays the incoming path in every case. The gateway keeps the SIP registration and wakes the phone through APNs/FCM, so an incoming call reaches a phone whose own sockets are dead or suspended.
+
+### Reconnecting cue
+
+A live call whose audio stops arriving is *recovering*: after `notify_network_change` moves an unheld call's media, or when an unheld connected call has heard nothing for 1 s (counting starts at its first packet, and afresh when it comes off hold). `on_media_recovering(call_id, true)` fires once; show "Reconnecting..." on the call. Meanwhile the core plays a soft beep on the speaker only (440 Hz, 120 ms, once a second, about -24 dBFS): it is never sent to the far end and never in a recording, and it does not play while the call is held or in a conference. The first authenticated packet ends it with `on_media_recovering(call_id, false)`; so does putting the call on hold. A call that ends while recovering gets no `false`: its `Ended` closes it.
 
 `CallInfo.codec` carries the negotiated codec's SDP name (`PCMU`, `PCMA`, `opus`, `G729`) once the call has media.
 
@@ -223,10 +231,19 @@ Rules, refused before any request with `InvalidLink`: the URL must be `https` (n
 ### Incoming (via push)
 
 1. Push notification wakes app
-2. App calls `handle_push_notification(payload)` to fetch SDP offer
+2. App calls `handle_push_notification(payload)` to fetch SDP offer. The core keeps the offer (about a minute) and starts a STUN lookup in the background.
 3. Platform reports call to CallKit/ConnectionService
-4. User answers -> `accept_incoming_call(token, codecs)` -> SDP answer sent to gateway
+4. User answers -> `accept_incoming_call(token, codecs)` -> SDP answer sent to gateway. It reuses the offer from step 2, and waits at most about 300 ms for STUN: without a public address the answer carries the interface address (the PBX relay latches onto the first authenticated packet either way). RTP starts as soon as the answer is built, before the gateway confirms the accept (held, sending silence, if another call has the speaker), and is stopped if the accept fails.
 5. RTP flows directly between app and PBX
+
+### Move a call between devices
+
+A user's call can move to another of their devices. Two ways in:
+
+- **Move here (pull).** On the device that should take the call, `pull_call(call_id, pull_call_id, credentials, codecs)`, with `pull_call_id` the id the apps use with `POST /me/calls/{id}/move` and `call_id` from `new_outgoing_call_id()`. It is an outgoing call to `*11` with `pull` in `POST /v1/calls` (the gateway sends `X-Aria-Pull`), so it reports `Ringing` then `Connected` and can be hung up at any point like `make_call_with_id`; the PBX answers it at once, swaps the legs and ends the other device's leg. `remote_uri` is `*11`, so keep showing the party of the pulled call. The offer does not wait for STUN (a known public address, or the interface address). From `Connected` until the first audio arrives, the core plays a soft connecting tick on the speaker (660 Hz, 40 ms, every 600 ms). `pull_call_id` must be 1-128 characters of `[A-Za-z0-9_.:-]`; otherwise it throws `InvalidState` and sends nothing.
+- **Move there (push).** The other device receives an ordinary incoming call carrying `CallOffer.move_id` and answers it; the fast answer path above applies.
+
+On the device the call leaves, the gateway reports the call ended with reason `moved`. The core plays a handoff chirp on the speaker (two short rising tones, 660 then 990 Hz, about 300 ms, about -20 dBFS) and only then stops the call's media and delivers `Ended` with `end_reason` `Moved`: show "Moved to another device". The call is out of `get_calls` from the start of the chirp.
 
 `CallOffer.move_id` (X-Aria-Move), `hold_return_id` and `hold_return_name` (X-Aria-Hold-Return, X-Aria-Hold-Return-Name) are informational; the core never answers on them.
 
@@ -336,14 +353,16 @@ Apps can be fully event-driven: install a `MobileEventHandler` with `set_event_h
 | Remote hangup (BYE) | `Ended`, emitted by the core within about 2 s of the gateway seeing the BYE. No app polling is needed. | From the gateway's `/status` `reason` (see below); `RemoteHangup` by default |
 | Blind transfer | `Ended` once the gateway reports the call transferred. A failed or timed-out transfer emits nothing; the call stays up. | `Transferred` |
 | Attended transfer | `Ended` for each of the two calls once the gateway reports them transferred. A failed or timed-out transfer emits nothing; both calls stay up. | `Transferred` |
+| Pull (`pull_call`) | As outgoing: `Ringing`, then `Connected` once the PBX has answered the pull. | `Failed` |
+| Moved to another device | `Ended` about 300 ms after the gateway reports the call moved, once the handoff chirp has played. | `Moved` |
 
-**End reasons.** `CallInfo.end_reason` is set only on the `Ended` event, and is null on every other event. When a call ends at the gateway, the core maps the `reason` from `GET /v1/calls/{token}/status` as follows: `bye_from_remote` -> `RemoteHangup`, `transferred` -> `Transferred`, `cancelled` -> `CallerCancelled`, `rejected` -> `Rejected`, `no_ack` (the PBX never acknowledged the answer) -> `Failed`, and `held_for_you` -> `HeldForYou`. A missing or unrecognised reason, or a call that just disappeared (`unknown` three times in a row), falls back to `RemoteHangup` for an active call and `CallerCancelled` for an offered one. For CallKit: `RemoteHangup`, `Transferred`, `CallerCancelled` and `HeldForYou` -> `.remoteEnded`; `AnsweredElsewhere` -> `.answeredElsewhere`; `Failed` -> `.failed`; `LocalHangup`, `Cancelled` and `Rejected` follow the app's own `hangup` or `reject_incoming_call`, so the app has already reported the end itself. `HeldForYou` also maps to `.remoteEnded` (`REMOTE` on Android's `DisconnectCause`), but the app shows 'Holding for you' rather than a dropped call: the PBX released this handset into a Hold for me wait (gateway reason `held_for_you`); the far party is still on the line, and the app shows the call as 'Holding for you', not as dropped. The gateway does not send `rejected` today. The mapping is there so that a decline elsewhere would arrive as `Rejected`. Android's `DisconnectCause` values map the same way (`REMOTE`, `ANSWERED_ELSEWHERE`, `ERROR`, `LOCAL`, `REJECTED`, `CANCELED`).
+**End reasons.** `CallInfo.end_reason` is set only on the `Ended` event, and is null on every other event. When a call ends at the gateway, the core maps the `reason` from `GET /v1/calls/{token}/status` as follows: `bye_from_remote` -> `RemoteHangup`, `transferred` -> `Transferred`, `cancelled` -> `CallerCancelled`, `rejected` -> `Rejected`, `no_ack` (the PBX never acknowledged the answer) -> `Failed`, `held_for_you` -> `HeldForYou`, and `moved` -> `Moved`. A missing or unrecognised reason, or a call that just disappeared (`unknown` three times in a row), falls back to `RemoteHangup` for an active call and `CallerCancelled` for an offered one. For CallKit: `RemoteHangup`, `Transferred`, `CallerCancelled` and `HeldForYou` -> `.remoteEnded`; `AnsweredElsewhere` -> `.answeredElsewhere`; `Failed` -> `.failed`; `LocalHangup`, `Cancelled` and `Rejected` follow the app's own `hangup` or `reject_incoming_call`, so the app has already reported the end itself. `Moved` maps to `.remoteEnded` (`REMOTE` on Android) too, shown as "Moved to another device". `HeldForYou` also maps to `.remoteEnded` (`REMOTE` on Android's `DisconnectCause`), but the app shows 'Holding for you' rather than a dropped call: the PBX released this handset into a Hold for me wait (gateway reason `held_for_you`); the far party is still on the line, and the app shows the call as 'Holding for you', not as dropped. The gateway does not send `rejected` today. The mapping is there so that a decline elsewhere would arrive as `Rejected`. Android's `DisconnectCause` values map the same way (`REMOTE`, `ANSWERED_ELSEWHERE`, `ERROR`, `LOCAL`, `REJECTED`, `CANCELED`).
 
 **Guarantees.** Each `call_id` that has been reported receives exactly one `Ended`, and nothing after it, whichever of the causes above wins a race. A call's events are delivered in the order its state changed, even when the changes come from different threads (for example concurrent `set_hold` and `set_mute`). Delivery is asynchronous: an engine method queues its events before it returns, but the callback may run before or after the method returns, so do not rely on either. Treat the events as the source of truth for call state and the method's return value as the outcome of that request.
 
 **Not carried by events.** `duration_secs` is not maintained by the core, so time calls from the `Connected` event.
 
-**Other callbacks.** `on_registration_changed` reports `"registered"` after `register_device` or `update_push_token` succeeds and `"unregistered"` after `unregister_device`, and the network-change statuses described under "Network changes". `on_auth_required` is described below. `on_error` fires with context `"hangup"` when a call has ended locally but the gateway did not confirm hanging it up, even after one retry on the call's own gateway instance. A 404 is the usual cause: the gateway does not know the call, because it lost it or was asked with the wrong token. The message names the call_id, and the other party may still be connected. `on_media_stats` is not currently emitted; read `get_media_stats` or `call_stats` when stats are needed.
+**Other callbacks.** `on_registration_changed` reports `"registered"` after `register_device` or `update_push_token` succeeds and `"unregistered"` after `unregister_device`, and the network-change statuses described under "Network changes". `on_auth_required` is described below. `on_error` fires with context `"hangup"` when a call has ended locally but the gateway did not confirm hanging it up, even after one retry on the call's own gateway instance. A 404 is the usual cause: the gateway does not know the call, because it lost it or was asked with the wrong token. The message names the call_id, and the other party may still be connected. `on_media_recovering(call_id, recovering)` is described under "Reconnecting cue"; it has a no-op default in Rust. `on_media_stats` is not currently emitted; read `get_media_stats` or `call_stats` when stats are needed.
 
 **Hangup never blocks.** `hangup` tears the call down locally, queues `Ended` and returns. The gateway hangup, bounded by a 5 s timeout, or the cancel for a ringing call runs in the background. `hangup` throws `AuthenticationError` only when there is no gateway token at all, after ending the call locally and without sending anything.
 

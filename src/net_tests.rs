@@ -578,7 +578,8 @@ fn engine(instances: &[&Instance]) -> (AriaMobileEngine, App, Arc<Speaker>) {
     });
     engine.poll_interval = Duration::from_millis(50);
     engine.rebind_stun_budget = Duration::from_millis(10);
-    engine.advertise_override = Some("127.0.0.1".into());
+    // No STUN: the interface address (loopback here) is what is offered.
+    engine.stun_probe = Arc::new(|| Box::pin(async { None }));
     engine.instance_lost_after = (Duration::from_millis(300), Duration::from_secs(3));
     *engine.registrar.failback_timing.write().unwrap() = registration::FailbackTiming {
         first: Duration::from_millis(200),

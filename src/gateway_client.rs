@@ -6,7 +6,7 @@
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::dns;
@@ -61,9 +61,14 @@ fn status_error(status: reqwest::StatusCode, otherwise: MobileError) -> MobileEr
     }
 }
 
+/// A route's HTTP client, shared by every clone of the route so that
+/// [`GatewayClient::reset_connections`] replaces it for all of them.
+type ClientSlot = Arc<RwLock<reqwest::Client>>;
+
 pub struct GatewayClient {
     base_url: String,
-    http: reqwest::Client,
+    /// The client of routes to the base URL (no SRV).
+    http: ClientSlot,
     /// Resolved gateway failover targets from SRV lookup, ordered by priority.
     /// First entry is the primary; rest are failover targets.
     ///
@@ -77,6 +82,33 @@ pub struct GatewayClient {
     /// and heartbeats go there first: an instance only places calls for, and
     /// pushes, devices registered on it.
     registered: RwLock<Option<Route>>,
+    /// Timeouts and retries of `update_media`; a field so tests can shorten
+    /// them.
+    media_update: RwLock<MediaUpdateTiming>,
+}
+
+/// How `update_media` fails fast and retries; see [`GatewayClient::update_media`].
+#[derive(Debug, Clone, Copy)]
+pub struct MediaUpdateTiming {
+    /// To set up a new connection.
+    pub connect: Duration,
+    /// For one attempt, connection included.
+    pub total: Duration,
+    /// Attempts in all.
+    pub attempts: u32,
+    /// Before the second attempt; doubled before each later one.
+    pub backoff: Duration,
+}
+
+impl Default for MediaUpdateTiming {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(2),
+            total: Duration::from_secs(5),
+            attempts: 3,
+            backoff: Duration::from_millis(250),
+        }
+    }
 }
 
 /// `host:port` of a URL (the URL itself if it does not parse).
@@ -252,6 +284,9 @@ struct MakeCallRequest {
     /// Our reference for the call, so it can be cancelled while it rings,
     /// before the gateway has assigned a call token.
     client_ref: String,
+    /// The call to pull to this device, for a call to `*11`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pull: Option<String>,
 }
 
 /// The JSON body of a gateway error response.
@@ -342,7 +377,10 @@ fn enforce_https(base_url: String) -> String {
 #[derive(Clone)]
 pub struct Route {
     url: String,
-    client: reqwest::Client,
+    client: ClientSlot,
+    /// The gateway domain and the address it is pinned to (an SRV target),
+    /// to build a fresh client the same way.
+    pin: Option<(String, std::net::SocketAddr)>,
     /// Which instance this is: the SRV target `host:port` (several routes
     /// share one URL, since each keeps the gateway's domain), or the base
     /// URL's authority when there is no SRV.
@@ -373,11 +411,44 @@ impl Route {
         format!("{}{}", self.url.trim_end_matches('/'), path)
     }
 
+    /// This route's (pooled) HTTP client.
+    fn client(&self) -> reqwest::Client {
+        self.client
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A client of its own for one request: no pooled connection, which may
+    /// be dead after a network change, and short timeouts.
+    fn fresh_client(&self, timing: &MediaUpdateTiming) -> reqwest::Client {
+        let mut builder = reqwest::Client::builder()
+            .use_preconfigured_tls(crate::tls::client_config())
+            .connect_timeout(timing.connect)
+            .timeout(timing.total)
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some((domain, addr)) = &self.pin {
+            builder = builder.resolve(domain, *addr);
+        }
+        builder.build().unwrap_or_else(|e| {
+            log::warn!("Could not build a fresh HTTP client ({e}); using the pooled one");
+            self.client()
+        })
+    }
+
     /// The base URL this route sends to.
     #[allow(dead_code)]
     pub fn base_url(&self) -> &str {
         &self.url
     }
+}
+
+/// How one `update_media` attempt failed.
+enum MediaUpdateFailure {
+    /// Worth another attempt.
+    Retry(MobileError),
+    Final(MobileError),
 }
 
 /// Where `make_call` places a call, and how it reports the attempt.
@@ -391,6 +462,9 @@ pub struct Placement<'a> {
     /// Place the call on this route only, with no failover: if it cannot be
     /// reached the call fails. `None` tries every route in turn.
     pub pin: Option<&'a Route>,
+    /// Pull this call of the user's to this device (`pull` in the request,
+    /// `X-Aria-Pull` on the INVITE); see `pull_call`.
+    pub pull: Option<&'a str>,
 }
 
 impl<'a> Placement<'a> {
@@ -401,6 +475,7 @@ impl<'a> Placement<'a> {
             client_ref,
             attempt,
             pin: None,
+            pull: None,
         }
     }
 }
@@ -424,19 +499,54 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl GatewayClient {
     pub fn new(base_url: String) -> Self {
-        let http = reqwest::Client::builder()
+        Self {
+            base_url: enforce_https(base_url),
+            http: Arc::new(RwLock::new(Self::build_client())),
+            resolved_targets: RwLock::new(Vec::new()),
+            registered: RwLock::new(None),
+            media_update: RwLock::new(MediaUpdateTiming::default()),
+        }
+    }
+
+    fn build_client() -> reqwest::Client {
+        reqwest::Client::builder()
             .use_preconfigured_tls(crate::tls::client_config())
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to create HTTP client");
+            .expect("Failed to create HTTP client")
+    }
 
-        Self {
-            base_url: enforce_https(base_url),
-            http,
-            resolved_targets: RwLock::new(Vec::new()),
-            registered: RwLock::new(None),
+    /// Drop every pooled connection, after a network change: one opened
+    /// over the old network can be dead without having been closed, and a
+    /// request sent on it waits out its whole timeout. Each route gets a new
+    /// client; requests already in flight finish on the old one.
+    pub fn reset_connections(&self) {
+        *self
+            .http
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Self::build_client();
+        for route in self
+            .resolved_targets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            if let Some((domain, addr)) = &route.pin {
+                *route
+                    .client
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Self::build_pinned_client(domain, *addr);
+            }
         }
+        log::info!("Gateway connections reset after a network change");
+    }
+
+    /// Shorten `update_media`'s timeouts and backoff (tests).
+    #[cfg(test)]
+    pub fn set_media_update_timing(&self, timing: MediaUpdateTiming) {
+        *self.media_update.write().unwrap() = timing;
     }
 
     /// Build an HTTP client pinned so that `domain` resolves to `addr`. This
@@ -520,7 +630,7 @@ impl GatewayClient {
     pub async fn health(&self, route: &Route) -> bool {
         matches!(
             route
-                .client
+                .client()
                 .get(route.url("/health"))
                 .timeout(HEALTH_TIMEOUT)
                 .send()
@@ -547,7 +657,8 @@ impl GatewayClient {
             .iter()
             .map(|u| Route {
                 url: u.to_string(),
-                client: self.http.clone(),
+                client: Arc::clone(&self.http),
+                pin: None,
                 target: authority_of(u),
             })
             .collect();
@@ -561,7 +672,8 @@ impl GatewayClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         resolved.first().cloned().unwrap_or_else(|| Route {
             url: self.base_url.clone(),
-            client: self.http.clone(),
+            client: Arc::clone(&self.http),
+            pin: None,
             target: authority_of(&self.base_url),
         })
     }
@@ -656,7 +768,8 @@ impl GatewayClient {
                     .iter()
                     .map(|t| Route {
                         url: build_target_url(scheme, &domain, t.port, path_prefix),
-                        client: Self::build_pinned_client(&domain, t.addr),
+                        client: Arc::new(RwLock::new(Self::build_pinned_client(&domain, t.addr))),
+                        pin: Some((domain.clone(), t.addr)),
                         target: format!("{}:{}", t.host, t.port),
                     })
                     .collect();
@@ -716,7 +829,7 @@ impl GatewayClient {
         };
 
         let (resp, route) = Self::send_on(routes, "Device registration", |r| {
-            r.client
+            r.client()
                 .post(r.url("/v1/devices"))
                 .bearer_auth(token)
                 .json(&req)
@@ -748,7 +861,7 @@ impl GatewayClient {
     ) -> HeartbeatOutcome {
         let path = format!("/v1/devices/{device_id}/heartbeat");
         match route
-            .client
+            .client()
             .post(route.url(&path))
             .bearer_auth(token)
             .timeout(HEARTBEAT_TIMEOUT)
@@ -770,7 +883,7 @@ impl GatewayClient {
     pub async fn unregister_device_on(&self, route: &Route, token: &str, device_id: &str) {
         let path = format!("/v1/devices/{device_id}");
         match route
-            .client
+            .client()
             .delete(route.url(&path))
             .bearer_auth(token)
             .send()
@@ -785,8 +898,16 @@ impl GatewayClient {
     /// Ask the instance holding the call to move its media: the gateway
     /// re-INVITEs the PBX with `sdp` and returns the PBX's answer.
     ///
+    /// Fails fast, since audio waits on it: each attempt opens a fresh
+    /// connection (a pooled one may be dead after the network change that
+    /// prompted this), within a 2 s connect and 5 s total timeout. A
+    /// timeout, a transport error or a 409 (another update of the call is
+    /// in progress) is retried, three attempts in all with 250 ms then
+    /// 500 ms between them; sending the same offer again is harmless.
+    ///
     /// 404 (unknown call, or a gateway without the route) is
-    /// `InvalidState`; 409 `GatewayError`; 502 `CallFailed`; 504 `Timeout`.
+    /// `InvalidState`; 409 after the retries `GatewayError`; 502
+    /// `CallFailed`; 504 `Timeout`.
     pub async fn update_media(
         &self,
         route: &Route,
@@ -794,6 +915,36 @@ impl GatewayClient {
         call_token: &str,
         sdp: &str,
     ) -> Result<String, MobileError> {
+        let timing = *self
+            .media_update
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut last = MobileError::NetworkError;
+        let mut backoff = timing.backoff;
+        for attempt in 1..=timing.attempts.max(1) {
+            if attempt > 1 {
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+            match Self::update_media_once(route, token, call_token, sdp, &timing).await {
+                Ok(answer) => return Ok(answer),
+                Err(MediaUpdateFailure::Retry(e)) => {
+                    log::warn!("Media update of {call_token}, attempt {attempt}: {e}");
+                    last = e;
+                }
+                Err(MediaUpdateFailure::Final(e)) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    async fn update_media_once(
+        route: &Route,
+        token: &str,
+        call_token: &str,
+        sdp: &str,
+        timing: &MediaUpdateTiming,
+    ) -> Result<String, MediaUpdateFailure> {
         #[derive(Serialize)]
         struct Body<'a> {
             sdp: &'a str,
@@ -803,23 +954,29 @@ impl GatewayClient {
             sdp_answer: String,
         }
         let resp = route
-            .client
+            .fresh_client(timing)
             .post(route.url(&format!("/v1/calls/{call_token}/media")))
             .bearer_auth(token)
             .json(&Body { sdp })
             .send()
-            .await?;
+            .await
+            .map_err(|e| MediaUpdateFailure::Retry(e.into()))?;
         let status = resp.status();
         if status.is_success() {
-            let a: Answer = read_json_capped(resp).await?;
-            return Ok(a.sdp_answer);
+            return match read_json_capped::<Answer>(resp).await {
+                Ok(a) => Ok(a.sdp_answer),
+                Err(e) => Err(MediaUpdateFailure::Retry(e)),
+            };
         }
         Err(match status.as_u16() {
-            401 => MobileError::AuthenticationError,
-            404 => MobileError::InvalidState,
-            502 => MobileError::CallFailed("the PBX refused the new media address".into()),
-            504 => MobileError::Timeout,
-            _ => MobileError::GatewayError,
+            401 => MediaUpdateFailure::Final(MobileError::AuthenticationError),
+            404 => MediaUpdateFailure::Final(MobileError::InvalidState),
+            409 => MediaUpdateFailure::Retry(MobileError::GatewayError),
+            502 => MediaUpdateFailure::Final(MobileError::CallFailed(
+                "the PBX refused the new media address".into(),
+            )),
+            504 => MediaUpdateFailure::Final(MobileError::Timeout),
+            _ => MediaUpdateFailure::Final(MobileError::GatewayError),
         })
     }
 
@@ -828,7 +985,7 @@ impl GatewayClient {
         let path = format!("/v1/devices/{device_id}");
         let (resp, _) = self
             .send("Device unregister", |r| {
-                r.client.delete(r.url(&path)).bearer_auth(token)
+                r.client().delete(r.url(&path)).bearer_auth(token)
             })
             .await?;
 
@@ -858,7 +1015,7 @@ impl GatewayClient {
         let last = routes.len().saturating_sub(1);
         let mut found = None;
         for (i, r) in routes.into_iter().enumerate() {
-            match r.client.get(r.url(&path)).bearer_auth(token).send().await {
+            match r.client().get(r.url(&path)).bearer_auth(token).send().await {
                 Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND && i < last => {
                     log::info!("Call offer not on {}; asking the next instance", r.target);
                 }
@@ -899,7 +1056,7 @@ impl GatewayClient {
         sdp_answer: &str,
     ) -> Result<(), MobileError> {
         let resp = route
-            .client
+            .client()
             .post(route.url(&format!("/v1/calls/{call_token}/accept")))
             .bearer_auth(token)
             .json(&AcceptCallRequest {
@@ -927,7 +1084,7 @@ impl GatewayClient {
         call_token: &str,
     ) -> Result<(), MobileError> {
         let resp = route
-            .client
+            .client()
             .post(route.url(&format!("/v1/calls/{call_token}/reject")))
             .bearer_auth(token)
             .send()
@@ -979,6 +1136,7 @@ impl GatewayClient {
             client_ref,
             attempt,
             pin,
+            pull,
         } = placement;
         // Let the gateway handle DNS resolution — passing pre-resolved
         // IP:port breaks the gateway's DNS parser.
@@ -994,6 +1152,7 @@ impl GatewayClient {
             sip_auth_username: credentials.auth_username.clone(),
             sip_display_name: credentials.display_name.clone(),
             client_ref: client_ref.to_string(),
+            pull: pull.map(str::to_string),
         };
 
         // An instance places calls only for devices registered on it, so a
@@ -1010,7 +1169,7 @@ impl GatewayClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r.clone());
             match r
-                .client
+                .client()
                 .post(r.url("/v1/calls"))
                 .timeout(MAKE_CALL_TIMEOUT)
                 .bearer_auth(token)
@@ -1080,7 +1239,7 @@ impl GatewayClient {
         client_ref: &str,
     ) -> Result<bool, MobileError> {
         let resp = route
-            .client
+            .client()
             .post(route.url("/v1/calls/cancel"))
             .bearer_auth(token)
             .json(&CancelCallRequest { client_ref })
@@ -1106,7 +1265,7 @@ impl GatewayClient {
         call_token: &str,
     ) -> Result<CallStatusResponse, MobileError> {
         let resp = route
-            .client
+            .client()
             .get(route.url(&format!("/v1/calls/{call_token}/status")))
             .bearer_auth(token)
             .send()
@@ -1134,7 +1293,7 @@ impl GatewayClient {
         call_token: &str,
     ) -> Result<(), MobileError> {
         let resp = route
-            .client
+            .client()
             .post(route.url(&format!("/v1/calls/{call_token}/hangup")))
             .timeout(HANGUP_TIMEOUT)
             .bearer_auth(token)
@@ -1175,7 +1334,7 @@ impl GatewayClient {
         target: &str,
     ) -> Result<(), MobileError> {
         let resp = route
-            .client
+            .client()
             .post(route.url(&format!("/v1/calls/{call_token}/transfer")))
             .bearer_auth(token)
             .json(&TransferCallRequest { target })
@@ -1218,7 +1377,7 @@ impl GatewayClient {
         replaces_token: &str,
     ) -> Result<(), MobileError> {
         let resp = route
-            .client
+            .client()
             .post(route.url(&format!("/v1/calls/{call_token}/transfer")))
             .bearer_auth(token)
             .json(&AttendedTransferRequest {
@@ -1605,6 +1764,7 @@ mod transfer_tests {
                     client_ref: "ref",
                     attempt: &attempt,
                     pin: None,
+                    pull: None,
                 },
             ))
             .unwrap_err();
@@ -1636,6 +1796,7 @@ mod transfer_tests {
                 client_ref: "ref",
                 attempt: &attempt,
                 pin: Some(&pin),
+                pull: None,
             },
         ))
         .unwrap();
@@ -1664,6 +1825,7 @@ mod transfer_tests {
                 client_ref: "ref",
                 attempt: &attempt,
                 pin: Some(&pin),
+                pull: None,
             },
         ))
         .unwrap_err();
@@ -1826,5 +1988,146 @@ mod transfer_tests {
                 assert!(matches!(err, MobileError::GatewayError), "{err:?}");
             }
         }
+    }
+}
+
+/// `update_media` fails fast and retries what is worth retrying.
+#[cfg(test)]
+mod media_update_tests {
+    use super::*;
+    use crate::mock_gateway::MockGateway;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    const ANSWER: &str = r#"{"sdp_answer":"v=0 answer"}"#;
+
+    fn quick(client: &GatewayClient) {
+        client.set_media_update_timing(MediaUpdateTiming {
+            connect: Duration::from_millis(200),
+            total: Duration::from_millis(300),
+            attempts: 3,
+            backoff: Duration::from_millis(10),
+        });
+    }
+
+    /// A gateway answering the n-th media update (from 0) with `script(n)`.
+    fn scripted(script: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -> MockGateway {
+        let n = AtomicUsize::new(0);
+        MockGateway::start(move |_| script(n.fetch_add(1, Ordering::SeqCst)))
+    }
+
+    fn update(client: &GatewayClient) -> Result<String, MobileError> {
+        block_on(client.update_media(&client.primary_route(), "jwt", "tok", "v=0 offer"))
+    }
+
+    #[test]
+    fn a_409_is_retried_until_the_update_goes_through() {
+        let gw = scripted(|n| match n {
+            0 | 1 => (409, r#"{"error":"media_update_pending"}"#.into()),
+            _ => (200, ANSWER.into()),
+        });
+        let client = GatewayClient::new(gw.base_url.clone());
+        quick(&client);
+        assert_eq!(update(&client).unwrap(), "v=0 answer");
+        let reqs = gw.requests();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs.iter().all(|r| r.path == "/v1/calls/tok/media"));
+        let body: serde_json::Value = serde_json::from_str(&reqs[2].body).unwrap();
+        assert_eq!(body, serde_json::json!({ "sdp": "v=0 offer" }));
+    }
+
+    #[test]
+    fn retries_are_bounded() {
+        let gw = scripted(|_| (409, "{}".into()));
+        let client = GatewayClient::new(gw.base_url.clone());
+        quick(&client);
+        assert!(matches!(update(&client), Err(MobileError::GatewayError)));
+        assert_eq!(gw.requests().len(), 3);
+    }
+
+    #[test]
+    fn a_final_answer_is_not_retried() {
+        for (status, want) in [
+            (404, MobileError::InvalidState),
+            (401, MobileError::AuthenticationError),
+            (504, MobileError::Timeout),
+        ] {
+            let gw = scripted(move |_| (status, "{}".into()));
+            let client = GatewayClient::new(gw.base_url.clone());
+            quick(&client);
+            let err = update(&client).unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&err),
+                std::mem::discriminant(&want),
+                "{status}: {err:?}"
+            );
+            assert_eq!(gw.requests().len(), 1, "{status}");
+        }
+    }
+
+    /// A gateway that does not answer in time: the attempt is cut at the
+    /// total timeout, not the 30 s of other requests, and tried again.
+    #[test]
+    fn a_stalled_attempt_times_out_fast_and_is_retried() {
+        let gw = scripted(|n| {
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            (200, ANSWER.into())
+        });
+        let client = GatewayClient::new(gw.base_url.clone());
+        quick(&client);
+        let started = Instant::now();
+        assert_eq!(update(&client).unwrap(), "v=0 answer");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A connection lost after the request was sent is retried too.
+    #[test]
+    fn a_dropped_connection_is_retried() {
+        let gw = scripted(|n| {
+            if n == 0 {
+                (0, String::new())
+            } else {
+                (200, ANSWER.into())
+            }
+        });
+        let client = GatewayClient::new(gw.base_url.clone());
+        quick(&client);
+        assert_eq!(update(&client).unwrap(), "v=0 answer");
+    }
+
+    /// Nothing listening: refused at once, three times, then a network error.
+    #[test]
+    fn an_unreachable_gateway_fails_after_three_quick_attempts() {
+        let client = GatewayClient::new("http://127.0.0.1:9".into());
+        quick(&client);
+        let started = Instant::now();
+        assert!(matches!(update(&client), Err(MobileError::NetworkError)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// After a network change every route gets a new client: the slot it
+    /// lives in is shared by every clone of a route, so the routes calls
+    /// hold pick it up too.
+    #[test]
+    fn routes_held_by_calls_share_the_client_that_reset_replaces() {
+        let client = GatewayClient::new("http://127.0.0.1:9".into());
+        let held = client.primary_route();
+        assert!(Arc::ptr_eq(&held.client, &client.primary_route().client));
+        client.reset_connections();
+        assert!(Arc::ptr_eq(&held.client, &client.primary_route().client));
     }
 }
