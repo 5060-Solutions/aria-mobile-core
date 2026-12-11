@@ -78,10 +78,6 @@ pub struct MobileMediaSession {
     bytes_received: Arc<AtomicU64>,
     /// Receive-side loss and jitter, fed by the RX thread.
     rx_quality: Arc<Mutex<crate::quality::RxQuality>>,
-    /// Microphone reads, and those that came back short or empty (the
-    /// platform had less than a frame ready, so silence was padded in).
-    capture_reads: Arc<AtomicU64>,
-    capture_short: Arc<AtomicU64>,
     /// (when, sent, received) samples for the per-second rates.
     rate_samples: Mutex<std::collections::VecDeque<(std::time::Instant, u64, u64)>>,
     // Audio levels (RMS * 1000, stored as u64 for atomic access)
@@ -305,30 +301,6 @@ impl Rebinder {
     }
 }
 
-/// Counts the platform's microphone reads on the way through, and those
-/// that returned less than the frame asked for. Wrapped around the bridge
-/// once per session, so the TX loop itself is untouched.
-struct CountingBridge {
-    inner: Arc<dyn PlatformAudioBridge>,
-    reads: Arc<AtomicU64>,
-    short: Arc<AtomicU64>,
-}
-
-impl PlatformAudioBridge for CountingBridge {
-    fn on_playback_audio(&self, samples: Vec<i16>, sample_rate: u32) {
-        self.inner.on_playback_audio(samples, sample_rate);
-    }
-
-    fn on_capture_audio(&self, sample_rate: u32, frame_size: u32) -> Vec<i16> {
-        let pcm = self.inner.on_capture_audio(sample_rate, frame_size);
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        if pcm.len() < frame_size as usize {
-            self.short.fetch_add(1, Ordering::Relaxed);
-        }
-        pcm
-    }
-}
-
 /// How far back the per-second rates look, and the least span they need.
 const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 const RATE_MIN_SPAN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -406,8 +378,6 @@ impl MobileMediaSession {
                 codec.clock_rate(),
                 std::time::Instant::now(),
             ))),
-            capture_reads: Arc::new(AtomicU64::new(0)),
-            capture_short: Arc::new(AtomicU64::new(0)),
             rate_samples: Mutex::new(std::collections::VecDeque::new()),
             rx_level: Arc::new(AtomicU64::new(0)),
             tx_level: Arc::new(AtomicU64::new(0)),
@@ -506,11 +476,6 @@ impl MobileMediaSession {
         // its RTP clock; the stats start from here.
         *locked(&self.rx_quality) =
             crate::quality::RxQuality::new(sample_rate, std::time::Instant::now());
-        let bridge: Arc<dyn PlatformAudioBridge> = Arc::new(CountingBridge {
-            inner: bridge,
-            reads: Arc::clone(&self.capture_reads),
-            short: Arc::clone(&self.capture_short),
-        });
         let frame_samples: u32 = match codec {
             AudioCodec::Opus => 960, // 20ms at 48kHz
             _ => 160,                // 20ms at 8kHz
@@ -1108,8 +1073,7 @@ impl MobileMediaSession {
             jitter_ms: rx.jitter_ms,
             sent_per_second,
             received_per_second,
-            capture_reads: self.capture_reads.load(Ordering::Relaxed),
-            capture_short_reads: self.capture_short.load(Ordering::Relaxed),
+            mic_gaps: self.capture_fallbacks(),
             ms_since_last_packet: rx.ms_since_last_packet,
             rtt_ms,
             remote_address: locked(&self.remote_addr).to_string(),
@@ -2646,19 +2610,13 @@ mod call_stats_tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    /// Gives the TX loop half-frames every other read.
-    struct HalfMic(AtomicU64);
+    /// A microphone that never has a frame ready.
+    struct DeadMic;
 
-    impl PlatformAudioBridge for HalfMic {
+    impl PlatformAudioBridge for DeadMic {
         fn on_playback_audio(&self, _: Vec<i16>, _: u32) {}
-        fn on_capture_audio(&self, _: u32, frame_size: u32) -> Vec<i16> {
-            let n = self.0.fetch_add(1, Ordering::Relaxed);
-            let len = if n.is_multiple_of(2) {
-                frame_size
-            } else {
-                frame_size / 2
-            };
-            vec![500_i16; len as usize]
+        fn on_capture_audio(&self, _: u32, _: u32) -> Vec<i16> {
+            Vec::new()
         }
     }
 
@@ -2670,7 +2628,7 @@ mod call_stats_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn call_stats_reports_measured_loss_rates_and_short_capture_reads() {
+    async fn call_stats_reports_measured_loss_rates_and_mic_gaps() {
         let placeholder: SocketAddr = "0.0.0.0:0".parse().expect("addr");
         let session = MobileMediaSession::new(placeholder, AudioCodec::Pcmu)
             .await
@@ -2679,7 +2637,7 @@ mod call_stats_tests {
             .parse()
             .expect("addr");
         let peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        session.start_with_bridge(Arc::new(HalfMic(AtomicU64::new(0))));
+        session.start_with_bridge(Arc::new(DeadMic));
 
         let first = session.call_stats("c1".into());
         assert_eq!(first.call_id, "c1");
@@ -2708,9 +2666,14 @@ mod call_stats_tests {
         let sent = s.sent_per_second.expect("a rate after a second");
         assert!(sent > 10.0 && sent < 60.0, "{sent}");
         assert!(s.received_per_second.expect("rx rate") > 10.0);
-        assert!(s.capture_reads > 10);
-        let half = s.capture_short_reads as f64 / s.capture_reads as f64;
-        assert!((0.4..=0.6).contains(&half), "{half}");
+        // Every frame sent so far was silence for want of a mic frame.
+        assert!(s.mic_gaps > 10, "{}", s.mic_gaps);
+        assert!(
+            s.mic_gaps <= s.packets_sent + 1,
+            "{} > {}",
+            s.mic_gaps,
+            s.packets_sent
+        );
         assert!(
             s.remote_address.starts_with("127.0.0.1:"),
             "{}",

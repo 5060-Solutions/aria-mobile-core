@@ -281,10 +281,10 @@ dictionary CallStats {
     /// `call_stats`: null until two reads at least a second apart.
     f64? sent_per_second;
     f64? received_per_second;
-    /// Microphone reads (`on_capture_audio`) so far, and how many returned
-    /// fewer samples than the frame asked for, padded with silence.
-    u64 capture_reads;
-    u64 capture_short_reads;
+    /// 20 ms frames sent as silence because the microphone had no frame
+    /// ready in time (`on_capture_audio` returned empty). Zero on a healthy
+    /// call; compare with `packets_sent`.
+    u64 mic_gaps;
     /// Milliseconds since the last incoming packet; null before the first.
     u64? ms_since_last_packet;
     /// Round-trip time. Always null for now: no RTCP on this path.

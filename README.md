@@ -177,7 +177,7 @@ Push stays the incoming path in every case. The gateway keeps the SIP registrati
 - packets and bytes sent and received, and packets sent and received per second over the last few seconds (50 is real time for 20 ms frames; null until two reads a second apart);
 - incoming loss from the far end's sequence numbers (RFC 3550 A.1/A.3), over the whole call and over about the last 10 s, not counting time on hold or a restarted stream (new SSRC);
 - incoming interarrival jitter (RFC 3550 A.8), and the time since the last incoming packet;
-- microphone reads, and how many returned less than a frame (padded with silence);
+- mic gaps: 20 ms frames sent as silence because the microphone had no frame ready in time;
 - an estimated MOS from the simplified ITU-T G.107 E-model (codec impairment and loss robustness from G.113, recent loss, jitter, 20 ms packetization), with a `quality` of `Good` (MOS 4.0 and up), `Fair` (3.6 and up), `Poor`, or `Unknown` (on hold, or under a second of audio). A live, unheld call with no incoming audio for 3 s is `Poor`.
 
 Not available: the mobile media path neither sends nor reads RTCP, so there is no round-trip time (`rtt_ms` is always null, and the MOS counts network delay as zero) and nothing about how the far end received our audio. There is no jitter buffer or packet-loss concealment on this path, so there are no buffer or concealment figures either.
