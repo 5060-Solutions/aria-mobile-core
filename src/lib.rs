@@ -8022,10 +8022,12 @@ mod tests {
         let speaker = Arc::new(Speaker::default());
         engine.set_audio_bridge(Box::new(ArcBridge(Arc::clone(&speaker))));
 
+        /// Loud frames played by the time `Ended` arrived, and its reason.
+        type SeenAtEnd = Option<(u64, Option<EndReason>)>;
         /// Notes how many loud frames had played when `Ended` arrived.
         struct AtEnd {
             speaker: Arc<Speaker>,
-            seen: Arc<Mutex<Option<(u64, Option<EndReason>)>>>,
+            seen: Arc<Mutex<SeenAtEnd>>,
         }
         impl MobileEventHandler for AtEnd {
             fn on_registration_changed(&self, _: String, _: String, _: Option<String>) {}
