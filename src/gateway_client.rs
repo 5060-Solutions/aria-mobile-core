@@ -1242,6 +1242,9 @@ impl GatewayClient {
                 if body.media_not_acceptable() {
                     return Err(MakeCallFailure::MediaNotAcceptable);
                 }
+                if pull.is_some() && body.error.as_deref() == Some("no_media") {
+                    return Err(MakeCallFailure::Error(MobileError::NoMedia));
+                }
                 if pull.is_some() {
                     if let Some(error) = body.sip_status.and_then(pull_refusal) {
                         return Err(MakeCallFailure::Error(error));

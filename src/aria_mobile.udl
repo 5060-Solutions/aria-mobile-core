@@ -190,6 +190,11 @@ enum EndReason {
     /// another device". The core has already played the handoff chirp (two
     /// short rising tones, about 300 ms) on the speaker before this `Ended`.
     "Moved",
+    /// A call moved to this device was hung up by the PBX because this
+    /// device sent no audio in time (`no_media`); the call stayed on the
+    /// other device. The device it returned to shows "The other device
+    /// didn't connect audio, so the call stayed here".
+    "NoMedia",
 };
 
 /// Information about an active call.
@@ -927,6 +932,11 @@ enum MobileError {
     /// `pull_call`: a transfer or another move of that call is under way
     /// (SIP 491). Nothing changed; try again in a moment.
     "PullBusy",
+    /// `pull_call`: the PBX hung the pulled call up because this device sent
+    /// no audio within about 4 s of answering (`no_media`); the call stayed
+    /// on the other device. Show "The other device didn't connect audio, so
+    /// the call stayed here".
+    "NoMedia",
 };
 
 /// Why a setup link could not be used. The message is written for the user

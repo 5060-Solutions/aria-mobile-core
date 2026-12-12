@@ -150,6 +150,11 @@ pub enum EndReason {
     /// The call moved to another device of the same user ("Move here" or a
     /// pull there); it goes on without this handset.
     Moved,
+    /// A call moved to this device was hung up by the PBX because this
+    /// device sent no audio in time (`no_media`); the call stayed on the
+    /// other device. Show "The other device didn't connect audio, so the
+    /// call stayed here" on the device the call returned to.
+    NoMedia,
 }
 
 impl EndReason {
@@ -165,6 +170,7 @@ impl EndReason {
             Some("no_ack" | "gateway_lost") => EndReason::Failed,
             Some("held_for_you") => EndReason::HeldForYou,
             Some("moved") => EndReason::Moved,
+            Some("no_media") => EndReason::NoMedia,
             _ => fallback,
         }
     }
@@ -362,6 +368,11 @@ pub enum MobileError {
     /// (SIP 491).
     #[error("Pull busy: the call is being transferred or moved")]
     PullBusy,
+    /// `pull_call`: the PBX hung the pulled call up because this device sent
+    /// no audio within about 4 s of answering (`no_media`); the call stayed
+    /// on the other device.
+    #[error("The other device did not connect audio, so the call stayed there")]
+    NoMedia,
 }
 
 impl From<reqwest::Error> for MobileError {

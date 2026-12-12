@@ -1392,7 +1392,12 @@ impl AriaMobileEngine {
                 media.start_with_bridge(bridge);
                 log::info!("Started RTP media for {call_id} with the audio bridge");
             }
-            None => log::warn!("No audio bridge set; {call_id} will have no audio"),
+            None => {
+                // RTP must still flow (a moved call is hung up by the PBX if
+                // nothing arrives in the first seconds): send silence.
+                media.start_with_bridge(Arc::new(media::SilentBridge));
+                log::warn!("No audio bridge set; {call_id} sends silence and has no audio");
+            }
         }
     }
 
@@ -3578,19 +3583,45 @@ struct MediaMove {
     keep_unchanged_path: bool,
 }
 
+/// How long to wait before offering again after a 504 from the gateway.
+const MEDIA_UPDATE_RESEND_DELAY: Duration = Duration::from_millis(500);
+
 impl MediaMove {
+    /// One media update with a fresh offer for `ip`:`port`.
+    async fn send_offer(&self, token: &str, ip: &str, port: u16) -> Result<String, MobileError> {
+        let sdp = self.rebinder.reoffer_sdp(ip, port);
+        self.gateway
+            .update_media(&self.route, token, &self.call_token, &sdp)
+            .await
+    }
+
     /// Offer `ip`:`port` to the PBX through the gateway and apply its
     /// answer. False when a later pass superseded this one meanwhile (the
     /// request is abandoned and nothing is applied).
     async fn reoffer(&self, pass: &mut media::RebindPass, ip: &str, port: u16) -> bool {
-        let sdp = self.rebinder.reoffer_sdp(ip, port);
         let (token, generation) = self.auth.snapshot();
-        let sent = self
-            .gateway
-            .update_media(&self.route, &token, &self.call_token, &sdp);
-        let Some(outcome) = pass.unless_superseded(sent).await else {
+        let sent = self.send_offer(&token, ip, port);
+        let Some(mut outcome) = pass.unless_superseded(sent).await else {
             return false;
         };
+        if matches!(outcome, Err(MobileError::Timeout)) {
+            // The gateway's re-INVITE timed out from here, but it may still
+            // succeed, so the outcome is unknown. Offer once more, built
+            // afresh from the current local state; a 409 `superseded` or
+            // any other answer is final and not repeated.
+            log::info!(
+                "Media update of {} timed out; offering the current address again once",
+                self.call_id
+            );
+            let again = async {
+                tokio::time::sleep(MEDIA_UPDATE_RESEND_DELAY).await;
+                self.send_offer(&token, ip, port).await
+            };
+            let Some(second) = pass.unless_superseded(again).await else {
+                return false;
+            };
+            outcome = second;
+        }
         let call_id = &self.call_id;
         match outcome {
             Ok(answer) => {
@@ -8073,6 +8104,30 @@ mod tests {
         }
     }
 
+    /// The PBX hung a pull up for want of audio: its own error, not a
+    /// generic failure.
+    #[test]
+    fn a_pull_the_pbx_dropped_for_no_media_says_so() {
+        let gw = MockGateway::start(|req| match req.path.as_str() {
+            "/v1/calls" => (502, r#"{"error":"no_media"}"#.into()),
+            _ => (200, "{}".into()),
+        });
+        let (engine, _recorder) = engine(&gw.base_url);
+        let err = engine
+            .pull_call(
+                new_outgoing_call_id(),
+                "call-1".into(),
+                registration().sip,
+                vec![],
+            )
+            .unwrap_err();
+        assert!(matches!(err, MobileError::NoMedia), "{err:?}");
+        assert_eq!(
+            EndReason::from_gateway(Some("no_media"), EndReason::RemoteHangup),
+            EndReason::NoMedia
+        );
+    }
+
     #[test]
     fn a_malformed_pull_id_is_refused_before_anything_is_sent() {
         let gw = MockGateway::start(|_| (200, "{}".into()));
@@ -8150,5 +8205,81 @@ mod tests {
         // The media stopped after the chirp.
         drain(&far, Duration::from_millis(100));
         assert_eq!(drain(&far, Duration::from_millis(200)), 0);
+    }
+
+    /// A 504 leaves the update's outcome unknown: the current offer is sent
+    /// once more, freshly built, and the second answer is applied.
+    #[test]
+    fn a_504_media_update_is_offered_again_once() {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = Arc::clone(&n);
+        let gw = MockGateway::start(move |req| {
+            if req.path.ends_with("/media") {
+                if n2.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (504, r#"{"error":"timeout"}"#.into())
+                } else {
+                    media_answer(5004)
+                }
+            } else {
+                (200, r#"{"status":"active"}"#.into())
+            }
+        });
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(None, Duration::from_millis(1));
+        insert_call(&engine, "c1", "tok-1");
+        attach_media(&engine, "c1", "127.0.0.1:5004".parse().unwrap());
+        engine.move_live_media();
+        assert!(eventually(|| media_bodies(&gw).len() == 2));
+        std::thread::sleep(Duration::from_millis(800));
+        let bodies = media_bodies(&gw);
+        assert_eq!(bodies.len(), 2, "one resend, no loop");
+        assert!(bodies[1].contains(&format!("m=audio {} ", port_of(&engine, "c1"))));
+    }
+
+    /// 409 `superseded` is final: no resend.
+    #[test]
+    fn a_superseded_media_update_is_not_offered_again() {
+        let gw = MockGateway::start(|req| {
+            if req.path.ends_with("/media") {
+                (409, r#"{"error":"superseded"}"#.into())
+            } else {
+                (200, r#"{"status":"active"}"#.into())
+            }
+        });
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(None, Duration::from_millis(1));
+        insert_call(&engine, "c1", "tok-1");
+        attach_media(&engine, "c1", "127.0.0.1:5004".parse().unwrap());
+        engine.move_live_media();
+        assert!(eventually(|| !media_bodies(&gw).is_empty()));
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!(media_bodies(&gw).len(), 1);
+    }
+
+    /// A call answered before the app has set an audio bridge still sends
+    /// RTP (silence) at once: the PBX drops a moved call that sends nothing.
+    #[test]
+    fn media_without_an_audio_bridge_still_sends_rtp() {
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let gw = MockGateway::start(|_| (200, "{}".into()));
+        let (engine, _recorder) = engine(&gw.base_url);
+        insert_call(&engine, "c1", "tok-1");
+        attach_media(&engine, "c1", far.local_addr().unwrap());
+        {
+            let calls = engine.calls.lock().unwrap();
+            engine.start_media(calls["c1"].media.as_ref(), "c1");
+        }
+        // The stream never pauses, so count for a bounded time.
+        far.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let end = Instant::now() + Duration::from_millis(400);
+        let mut buf = [0_u8; 2048];
+        let mut packets = 0;
+        while Instant::now() < end {
+            if far.recv_from(&mut buf).is_ok() {
+                packets += 1;
+            }
+        }
+        assert!(packets >= 5, "{packets} packets");
     }
 }
