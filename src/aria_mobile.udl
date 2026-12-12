@@ -401,7 +401,7 @@ callback interface MobileEventHandler {
 
     /// A live call's audio stopped arriving (`recovering` true) or came back
     /// (false). True after `notify_network_change` moves an unheld call's
-    /// media, or when an unheld connected call has heard nothing for 1 s;
+    /// media, or when an unheld connected call has heard nothing for 3 s (longer than the status poll, so a call that ended is reported ended rather than reconnecting);
     /// false at the first authenticated packet, or when the call is put on
     /// hold. Meanwhile the core plays a soft beep (440 Hz, 120 ms, once a
     /// second, about -24 dBFS) on the speaker only, never sent or recorded.

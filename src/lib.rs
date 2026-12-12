@@ -451,7 +451,7 @@ fn end_call_locally(
 /// of the map at once, like any end, but its media is stopped, and `Ended`
 /// queued, only after the handoff chirp has played on the speaker (about
 /// 300 ms, on a thread of its own), so the app does not tear its audio down
-/// under the chirp. Returns whether this call did the teardown.
+/// under the chirp. A held or conferenced call ends without the chirp. Returns whether this call did the teardown.
 fn end_moved_call(calls: &CallMap, events: &Arc<Dispatcher>, call_id: &str) -> bool {
     let Some(mut call) = remove_call(
         &mut calls
@@ -466,12 +466,21 @@ fn end_moved_call(calls: &CallMap, events: &Arc<Dispatcher>, call_id: &str) -> b
     if let Some(media) = &media {
         media.set_recorder(None);
     }
+    // An ended call reports no more recovering (its `Ended` closes it).
+    if let Some(media) = &media {
+        media.set_recovery_listener(None);
+    }
     // The poll and the recording stop now; the media is not in the call.
+    // A held or conferenced call does not own the speaker: no chirp over
+    // the call that does.
+    let chirp = !call.info.on_hold && !call.info.in_conference;
     stop_call(&mut call);
     let events = Arc::clone(events);
     std::thread::spawn(move || {
         if let Some(media) = media {
-            media.play_handoff_chirp();
+            if chirp {
+                media.play_handoff_chirp();
+            }
             media.stop();
         }
         emit_ended(&events, &call, EndReason::Moved);
@@ -648,6 +657,10 @@ pub struct AriaMobileEngine {
     instance_lost_after: (Duration, Duration),
     /// Finds the public IP (STUN); see [`StunProbe`].
     stun_probe: StunProbe,
+    /// Leave a call's media alone on a network change that kept its path
+    /// (see `Rebinder::path_unchanged`). A field so tests on one machine,
+    /// whose route never changes, can move media anyway.
+    keep_unchanged_path: bool,
     /// The public IP STUN found last, on which network (`network_epoch`)
     /// and when; reused to answer and pull calls without waiting.
     stun_hint: Arc<Mutex<Option<(String, u64, Instant)>>>,
@@ -896,6 +909,7 @@ impl AriaMobileEngine {
             rebind_stun_budget: REBIND_STUN_BUDGET,
             instance_lost_after: (INSTANCE_LOST_AFTER, INSTANCE_LOST_ALONE_AFTER),
             stun_probe: Arc::new(|| Box::pin(media::stun_public_ip())),
+            keep_unchanged_path: true,
             stun_hint: Arc::default(),
             network_epoch: Arc::default(),
             fetched_offers: Mutex::new(HashMap::new()),
@@ -1446,6 +1460,10 @@ impl AriaMobileEngine {
                 .values()
                 .any(|c| c.info.state == CallState::Connected && !c.info.on_hold);
             media.set_hold(other_unheld);
+            if offer.move_id.is_some() && !other_unheld {
+                // A call moved here: chirp when its audio arrives.
+                media.arm_landing_cue();
+            }
             self.start_media(Some(media), &call_id);
         }
 
@@ -3534,6 +3552,7 @@ impl AriaMobileEngine {
                 route,
                 call_token,
                 rebinder,
+                keep_unchanged_path: self.keep_unchanged_path,
             };
             let probe = Arc::clone(&self.stun_probe);
             let budget = self.rebind_stun_budget;
@@ -3556,6 +3575,7 @@ struct MediaMove {
     route: Route,
     call_token: String,
     rebinder: media::Rebinder,
+    keep_unchanged_path: bool,
 }
 
 impl MediaMove {
@@ -3604,6 +3624,10 @@ impl MediaMove {
 /// 5. Re-offer again with the public address only if it differs.
 ///
 /// The call is never ended by this, whatever the outcome.
+/// How long a call's media move waits for a burst of network changes to
+/// settle; a later change in that time supersedes it.
+const REBIND_SETTLE: Duration = Duration::from_millis(150);
+
 async fn move_call_media(
     mover: MediaMove,
     mut pass: media::RebindPass,
@@ -3614,10 +3638,17 @@ async fn move_call_media(
     epoch: Arc<AtomicU64>,
 ) {
     let _turn = mover.rebinder.turn().await;
+    // Platforms report a network change as a burst of callbacks: let it
+    // settle, so the burst moves the media once.
+    tokio::time::sleep(REBIND_SETTLE).await;
     if pass.superseded() {
         return;
     }
     let call_id = &mover.call_id;
+    if mover.keep_unchanged_path && mover.rebinder.path_unchanged().await {
+        log::info!("Media of {call_id} still arrives on the same route; not moving it");
+        return;
+    }
     if !held {
         mover.rebinder.begin_recovering();
     }

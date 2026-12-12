@@ -104,7 +104,9 @@ impl Default for MediaUpdateTiming {
     fn default() -> Self {
         Self {
             connect: Duration::from_secs(2),
-            total: Duration::from_secs(5),
+            // Longer than the gateway may take: it waits for a pending
+            // accept, then retransmits the re-INVITE for up to 8 s.
+            total: Duration::from_secs(12),
             attempts: 3,
             backoff: Duration::from_millis(250),
         }
@@ -919,14 +921,17 @@ impl GatewayClient {
     ///
     /// Fails fast, since audio waits on it: each attempt opens a fresh
     /// connection (a pooled one may be dead after the network change that
-    /// prompted this), within a 2 s connect and 5 s total timeout. A
-    /// timeout, a transport error or a 409 (another update of the call is
-    /// in progress) is retried, three attempts in all with 250 ms then
-    /// 500 ms between them; sending the same offer again is harmless.
+    /// prompted this), within a 2 s connect and 12 s total timeout (longer
+    /// than the gateway's own re-INVITE window). A timeout or a transport
+    /// error is retried, three attempts in all with 250 ms then 500 ms
+    /// between them; the gateway queues concurrent updates of a call and
+    /// sends only the newest, so sending the same offer again is harmless.
     ///
-    /// 404 (unknown call, or a gateway without the route) is
-    /// `InvalidState`; 409 after the retries `GatewayError`; 502
-    /// `CallFailed`; 504 `Timeout`.
+    /// A gateway answer is final: 404 (unknown call, or a gateway without
+    /// the route) is `InvalidState`; 409 (the gateway relays this call's
+    /// media itself) `GatewayError`; 502 `CallFailed`; 504 `Timeout`; a 2xx
+    /// whose body cannot be read `GatewayError` (the re-INVITE is done, so
+    /// it is not sent again).
     pub async fn update_media(
         &self,
         route: &Route,
@@ -984,13 +989,16 @@ impl GatewayClient {
         if status.is_success() {
             return match read_json_capped::<Answer>(resp).await {
                 Ok(a) => Ok(a.sdp_answer),
-                Err(e) => Err(MediaUpdateFailure::Retry(e)),
+                Err(e) => {
+                    log::warn!("Media update answered, but its body was unreadable: {e}");
+                    Err(MediaUpdateFailure::Final(MobileError::GatewayError))
+                }
             };
         }
         Err(match status.as_u16() {
             401 => MediaUpdateFailure::Final(MobileError::AuthenticationError),
             404 => MediaUpdateFailure::Final(MobileError::InvalidState),
-            409 => MediaUpdateFailure::Retry(MobileError::GatewayError),
+            409 => MediaUpdateFailure::Final(MobileError::GatewayError),
             502 => MediaUpdateFailure::Final(MobileError::CallFailed(
                 "the PBX refused the new media address".into(),
             )),
@@ -2052,28 +2060,13 @@ mod media_update_tests {
         block_on(client.update_media(&client.primary_route(), "jwt", "tok", "v=0 offer"))
     }
 
-    #[test]
-    fn a_409_is_retried_until_the_update_goes_through() {
-        let gw = scripted(|n| match n {
-            0 | 1 => (409, r#"{"error":"media_update_pending"}"#.into()),
-            _ => (200, ANSWER.into()),
-        });
-        let client = GatewayClient::new(gw.base_url.clone());
-        quick(&client);
-        assert_eq!(update(&client).unwrap(), "v=0 answer");
-        let reqs = gw.requests();
-        assert_eq!(reqs.len(), 3);
-        assert!(reqs.iter().all(|r| r.path == "/v1/calls/tok/media"));
-        let body: serde_json::Value = serde_json::from_str(&reqs[2].body).unwrap();
-        assert_eq!(body, serde_json::json!({ "sdp": "v=0 offer" }));
-    }
-
+    /// Transport failures are retried, a bounded number of times.
     #[test]
     fn retries_are_bounded() {
-        let gw = scripted(|_| (409, "{}".into()));
+        let gw = scripted(|_| (0, String::new()));
         let client = GatewayClient::new(gw.base_url.clone());
         quick(&client);
-        assert!(matches!(update(&client), Err(MobileError::GatewayError)));
+        assert!(update(&client).is_err());
         assert_eq!(gw.requests().len(), 3);
     }
 
@@ -2083,8 +2076,13 @@ mod media_update_tests {
             (404, MobileError::InvalidState),
             (401, MobileError::AuthenticationError),
             (504, MobileError::Timeout),
+            // The gateway relays this call's media: no update will do.
+            (409, MobileError::GatewayError),
+            // Answered, but unreadable: the re-INVITE is done already.
+            (200, MobileError::GatewayError),
         ] {
-            let gw = scripted(move |_| (status, "{}".into()));
+            let body = if status == 200 { "not json" } else { "{}" };
+            let gw = scripted(move |_| (status, body.into()));
             let client = GatewayClient::new(gw.base_url.clone());
             quick(&client);
             let err = update(&client).unwrap_err();

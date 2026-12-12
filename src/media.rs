@@ -252,11 +252,25 @@ impl Rebinder {
             Arc::new(socket),
         );
         self.local_port.store(port, Ordering::Relaxed);
+        *locked(&self.passes.route) = Some(local_interface_ip_towards(None).await);
         log::info!(
             "RTP rebound from port {} to {port} (advertising {ip} first)",
             old.local_addr().map(|a| a.port()).unwrap_or(0)
         );
         Ok((port, ip))
+    }
+
+    /// Whether a network change left this call's path as it was: the
+    /// default route's address is the one the media last bound on, and
+    /// authenticated audio arrived within [`PATH_ALIVE`]. Such a call is not
+    /// moved (no new socket, no re-offer, no cue): an app's repeated network
+    /// callbacks or a return to the foreground cost nothing.
+    pub async fn path_unchanged(&self) -> bool {
+        if !self.recovery.heard_within(PATH_ALIVE) {
+            return false;
+        }
+        let now = local_interface_ip_towards(None).await;
+        locked(&self.passes.route).as_deref() == Some(now.as_str())
     }
 
     /// Start a network-change pass of this call. A pass started later
@@ -439,7 +453,10 @@ impl MobileMediaSession {
             recorder: Arc::new(Mutex::new(None)),
             consent_tone: Arc::new(Mutex::new(None)),
             recovery: Recovery::new(Arc::clone(&running)),
-            rebind_passes: RebindPasses::default(),
+            rebind_passes: RebindPasses {
+                route: Arc::new(Mutex::new(Some(local_interface_ip_towards(None).await))),
+                ..RebindPasses::default()
+            },
             bridge: Mutex::new(None),
         })
     }
@@ -551,6 +568,7 @@ impl MobileMediaSession {
             let recorder_rx = self.recorder.clone();
             let dtmf_events_rx = self.dtmf_events.clone();
             let mut silence = SilenceWatch::new(self.recovery.clone());
+            let recovery_rx = self.recovery.clone();
 
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -734,7 +752,20 @@ impl MobileMediaSession {
                                 .clone();
                             match conference {
                                 Some((conference, leg)) => conference.push_rx(leg, &pcm),
-                                None => bridge_rx.on_playback_audio(pcm, sample_rate),
+                                None => {
+                                    // A local cue rides on the far end's
+                                    // frame (after the recording and the AI
+                                    // tap took it), so the speaker still gets
+                                    // one frame per frame: no interleaving,
+                                    // no added delay.
+                                    let mut pcm = pcm;
+                                    if let Some(cue) = recovery_rx.cue_frame(pcm.len(), sample_rate)
+                                    {
+                                        mix_into(&mut pcm, &cue);
+                                    }
+                                    recovery_rx.mark_played();
+                                    bridge_rx.on_playback_audio(pcm, sample_rate);
+                                }
                             }
                         }
                     }
@@ -898,8 +929,13 @@ impl MobileMediaSession {
                         // A local cue (the reconnecting beep, the connecting
                         // tick) goes to the speaker only, never into what is
                         // sent or recorded; not while held or conferenced,
-                        // when this call does not own the speaker.
-                        if conference.is_none() && !on_hold.load(Ordering::Relaxed) {
+                        // when this call does not own the speaker. While the
+                        // far end's audio is playing, the RX loop mixes the
+                        // cue into it instead.
+                        if conference.is_none()
+                            && !on_hold.load(Ordering::Relaxed)
+                            && !recovery_tx.far_end_playing()
+                        {
                             if let Some(cue) =
                                 recovery_tx.cue_frame(frame_samples as usize, sample_rate)
                             {
@@ -1048,6 +1084,12 @@ impl MobileMediaSession {
     #[cfg(test)]
     pub fn is_recovering(&self) -> bool {
         self.recovery.is_recovering()
+    }
+
+    /// Play the handoff chirp once when the first authenticated packet
+    /// arrives (a call moved to this device), with no cue before it.
+    pub fn arm_landing_cue(&self) {
+        self.recovery.arm_landing();
     }
 
     /// Play the connecting tick on the local speaker until the first
@@ -1707,6 +1749,30 @@ impl SlotCue {
     }
 }
 
+/// How recently audio must have arrived for a network change to leave a
+/// call's media where it is ([`Rebinder::path_unchanged`]).
+pub(crate) const PATH_ALIVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// How recently a far-end frame must have played for the RX loop, not the
+/// TX loop, to carry the local cue: two frames.
+const FAR_END_PLAYING_MS: u64 = 40;
+
+/// Milliseconds on a monotonic clock that starts at its first use.
+fn cue_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Add `cue` to `pcm`, clamped to the 16-bit range.
+fn mix_into(pcm: &mut [i16], cue: &[i16]) {
+    for (s, c) in pcm.iter_mut().zip(cue) {
+        *s = s.saturating_add(*c);
+    }
+}
+
 /// Told when a call starts or stops recovering (`true`, then `false`).
 pub type RecoveryListener = Arc<dyn Fn(bool) + Send + Sync>;
 
@@ -1730,6 +1796,12 @@ pub(crate) struct Recovery {
     active: Arc<AtomicBool>,
     /// The first audio should play the landed chirp (a pull or a move).
     landing: Arc<AtomicBool>,
+    /// When the RX loop last played a far-end frame, in ms of
+    /// [`cue_clock_ms`]; 0 for never.
+    far_end_played: Arc<std::sync::atomic::AtomicU64>,
+    /// When authenticated audio last arrived, in ms of [`cue_clock_ms`];
+    /// 0 for never.
+    heard_at: Arc<std::sync::atomic::AtomicU64>,
     cue: Arc<Mutex<Option<SlotCue>>>,
     listener: Arc<Mutex<Option<RecoveryListener>>>,
     /// The session's: nothing is reported once it has stopped.
@@ -1737,7 +1809,10 @@ pub(crate) struct Recovery {
 }
 
 /// How long a live, unheld call may hear nothing before it is recovering.
-pub(crate) const SILENCE_BEFORE_RECOVERING: std::time::Duration = std::time::Duration::from_secs(1);
+///
+/// Longer than the gateway status poll (2 s) plus a round trip, so a call
+/// the far end or a move has ended is reported `Ended`, not reconnecting.
+pub(crate) const SILENCE_BEFORE_RECOVERING: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Recovery {
     fn new(running: Arc<AtomicBool>) -> Self {
@@ -1745,6 +1820,8 @@ impl Recovery {
             recovering: Arc::default(),
             active: Arc::default(),
             landing: Arc::default(),
+            far_end_played: Arc::default(),
+            heard_at: Arc::default(),
             cue: Arc::default(),
             listener: Arc::default(),
             running,
@@ -1779,6 +1856,12 @@ impl Recovery {
         self.begin();
     }
 
+    /// Play nothing until the first packet, then the landed chirp.
+    fn arm_landing(&self) {
+        self.landing.store(true, Ordering::Release);
+        self.active.store(true, Ordering::Release);
+    }
+
     /// Play the connecting tick until the first packet, then the landed
     /// chirp.
     fn connecting(&self) {
@@ -1805,6 +1888,8 @@ impl Recovery {
     /// `false` if it was recovering, and play the landed chirp if a pull or
     /// a move is what it waited for. A chirp already playing is left to end.
     pub(crate) fn heard(&self) {
+        self.heard_at
+            .store(cue_clock_ms().max(1), Ordering::Relaxed);
         if !self.active.load(Ordering::Acquire) {
             return;
         }
@@ -1832,6 +1917,25 @@ impl Recovery {
     #[cfg(test)]
     pub(crate) fn is_recovering(&self) -> bool {
         self.recovering.load(Ordering::Acquire)
+    }
+
+    /// Whether authenticated audio arrived within `window`.
+    fn heard_within(&self, window: std::time::Duration) -> bool {
+        let at = self.heard_at.load(Ordering::Relaxed);
+        at != 0 && cue_clock_ms().saturating_sub(at) <= window.as_millis() as u64
+    }
+
+    /// The RX loop played a far-end frame.
+    fn mark_played(&self) {
+        self.far_end_played
+            .store(cue_clock_ms().max(1), Ordering::Relaxed);
+    }
+
+    /// Whether far-end audio is playing (a frame within the last
+    /// [`FAR_END_PLAYING_MS`]): the RX loop then carries the cue.
+    fn far_end_playing(&self) -> bool {
+        let at = self.far_end_played.load(Ordering::Relaxed);
+        at != 0 && cue_clock_ms().saturating_sub(at) <= FAR_END_PLAYING_MS
     }
 
     /// The next frame of the cue, if one is playing.
@@ -1903,6 +2007,9 @@ impl SilenceWatch {
 pub struct RebindPasses {
     latest: Arc<tokio::sync::watch::Sender<u64>>,
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// The device's address on its default route when the media last
+    /// (re)bound; `None` before the first look.
+    route: Arc<Mutex<Option<String>>>,
 }
 
 impl RebindPasses {
@@ -4823,6 +4930,16 @@ mod handover_tests {
     }
 
     #[test]
+    fn a_call_moved_here_is_silent_until_its_audio_then_chirps() {
+        let (r, heard) = recovery();
+        r.arm_landing();
+        assert!(r.cue_frame(160, 8000).is_none(), "nothing before the audio");
+        r.heard();
+        assert_eq!(drain(&r).len(), 2400);
+        assert!(heard.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn hold_cuts_the_landed_chirp_and_the_landing() {
         let (r, _) = recovery();
         r.connecting();
@@ -4863,21 +4980,21 @@ mod handover_tests {
         assert!(!r.is_recovering());
 
         watch.heard(at(5000));
-        watch.tick(false, at(5900));
-        assert!(!r.is_recovering(), "under a second");
-        watch.tick(false, at(6100));
-        assert!(r.is_recovering(), "over a second");
-        watch.heard(at(6200));
+        watch.tick(false, at(7900));
+        assert!(!r.is_recovering(), "under three seconds");
+        watch.tick(false, at(8100));
+        assert!(r.is_recovering(), "over three seconds");
+        watch.heard(at(8200));
         assert!(!r.is_recovering());
 
         // Held for a long time, then resumed: counting starts again.
-        watch.tick(true, at(7000));
+        watch.tick(true, at(9000));
         watch.tick(true, at(20_000));
         assert!(!r.is_recovering());
         watch.tick(false, at(20_000));
-        watch.tick(false, at(20_900));
+        watch.tick(false, at(22_900));
         assert!(!r.is_recovering());
-        watch.tick(false, at(21_100));
+        watch.tick(false, at(23_100));
         assert!(r.is_recovering());
         assert_eq!(*heard.lock().unwrap(), [true, false, true]);
     }
@@ -4975,20 +5092,42 @@ mod handover_tests {
         }
         assert!(sent > 40, "{sent}");
 
-        // A packet from the peer ends it, and the landed chirp (300 ms)
-        // plays once: the media moved, and its audio is back.
+        // Audio from the peer (a packet every 20 ms, as a call sends) ends
+        // it, and the landed chirp (300 ms) plays once: the media moved, and
+        // its audio is back. The chirp rides on the far end's frames, so
+        // the speaker gets one frame per packet, never extra ones.
         let target = SocketAddr::from(([127, 0, 0, 1], session.local_port()));
         let before = ears.loud_frames();
-        peer.send_to(&pcmu(1), target).await.unwrap();
+        let sent_packets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sender = {
+            let counter = Arc::clone(&sent_packets);
+            tokio::spawn(async move {
+                // Far longer than the test runs; it is aborted.
+                for seq in 1..u16::MAX {
+                    peer.send_to(&pcmu(seq), target).await.unwrap();
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!session.is_recovering());
+        let frames_at = ears.played.lock().unwrap().len();
+        let packets_at = sent_packets.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(500)).await;
+        let frames = ears.played.lock().unwrap().len() - frames_at;
+        let packets = sent_packets.load(Ordering::SeqCst) - packets_at;
+        assert!(
+            frames <= packets + 3,
+            "{frames} frames played for {packets} packets: the cue was interleaved"
+        );
         let after = ears.loud_frames();
         assert!(
             after >= before + 8,
             "the landed chirp played: {before} -> {after}"
         );
         tokio::time::sleep(Duration::from_millis(400)).await;
+        sender.abort();
         session.stop();
         assert_eq!(ears.loud_frames(), after, "no beep once audio is back");
         assert_eq!(*reported.lock().unwrap(), [true, false]);
@@ -5003,7 +5142,7 @@ mod handover_tests {
 
     /// The RX loop notices audio stopping on a live call, and its return.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn audio_that_stops_for_a_second_is_recovering_until_it_returns() {
+    async fn audio_that_stops_for_three_seconds_is_recovering_until_it_returns() {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let session = MobileMediaSession::new(peer.local_addr().unwrap(), AudioCodec::Pcmu)
             .await
@@ -5016,7 +5155,7 @@ mod handover_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!session.is_recovering());
-        tokio::time::sleep(Duration::from_millis(1400)).await;
+        tokio::time::sleep(Duration::from_millis(3400)).await;
         assert!(session.is_recovering());
         assert!(ears.loud_frames() > 0, "beeping");
         peer.send_to(&pcmu(10), target).await.unwrap();
@@ -5025,7 +5164,7 @@ mod handover_tests {
 
         // On hold, nothing arriving is not recovering.
         session.set_hold(true);
-        tokio::time::sleep(Duration::from_millis(1400)).await;
+        tokio::time::sleep(Duration::from_millis(3400)).await;
         assert!(!session.is_recovering());
         session.stop();
     }

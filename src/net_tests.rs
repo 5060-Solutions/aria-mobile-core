@@ -580,6 +580,8 @@ fn engine(instances: &[&Instance]) -> (AriaMobileEngine, App, Arc<Speaker>) {
     engine.rebind_stun_budget = Duration::from_millis(10);
     // No STUN: the interface address (loopback here) is what is offered.
     engine.stun_probe = Arc::new(|| Box::pin(async { None }));
+    // One machine's route never changes: move the media on every change.
+    engine.keep_unchanged_path = false;
     engine.instance_lost_after = (Duration::from_millis(300), Duration::from_secs(3));
     *engine.registrar.failback_timing.write().unwrap() = registration::FailbackTiming {
         first: Duration::from_millis(200),
@@ -716,6 +718,39 @@ fn a_network_switch_mid_call_keeps_audio_flowing_both_ways() {
             .ends_with(&["recovering".into(), "registered".into()]),
         "{:?}",
         app.statuses()
+    );
+    engine.hangup(call_id).unwrap();
+}
+
+/// A network change that kept the call's path (same default-route address,
+/// audio still arriving: an app's repeated callback, a return to the
+/// foreground) leaves the media alone: same socket, no re-offer.
+#[test]
+fn a_network_change_that_kept_the_path_leaves_the_media_alone() {
+    let gw = Instance::start("gw1");
+    let relay = Relay::start();
+    gw.with_relay(&relay);
+    let (mut engine, _app, speaker) = engine(&[&gw]);
+    engine.keep_unchanged_path = true;
+    engine.register_device(registration()).unwrap();
+    let call_id = call(&engine);
+    let port = local_port_of(&engine, &call_id);
+    wait_until("audio both ways", Duration::from_secs(3), || {
+        relay.heard_from(port) >= 10 && speaker.loud_frames.load(Ordering::Relaxed) >= 10
+    });
+
+    engine.notify_network_change();
+    engine.notify_network_change();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(local_port_of(&engine, &call_id), port, "same socket");
+    assert!(
+        !gw.0
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.path.ends_with("/media")),
+        "no re-offer"
     );
     engine.hangup(call_id).unwrap();
 }
