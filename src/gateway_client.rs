@@ -929,7 +929,8 @@ impl GatewayClient {
     ///
     /// A gateway answer is final: 404 (unknown call, or a gateway without
     /// the route) is `InvalidState`; 409 (the gateway relays this call's
-    /// media itself) `GatewayError`; 502 `CallFailed`; 504 `Timeout`; a 2xx
+    /// media itself, or `superseded`: a newer update replaced this one)
+    /// `GatewayError`; 502 `CallFailed`; 504 `Timeout`; a 2xx
     /// whose body cannot be read `GatewayError` (the re-INVITE is done, so
     /// it is not sent again).
     pub async fn update_media(
