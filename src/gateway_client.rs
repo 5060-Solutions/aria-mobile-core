@@ -304,6 +304,25 @@ struct SipErrorBody {
     sip_status: Option<u16>,
 }
 
+/// What a pull's SIP refusal means to the app (aria-cloud-pbx
+/// docs/call-move.md): 404 (or 481) is "no such call here", which a call on
+/// the other node of a cluster also gets, so the app falls back to the move
+/// API; 491 is a transfer or another move under way, worth one more try.
+/// Anything else stays an ordinary failed call.
+pub(crate) fn pull_refusal(sip_status: u16) -> Option<MobileError> {
+    match sip_status {
+        404 | 481 => Some(MobileError::NothingToPull),
+        491 => Some(MobileError::PullBusy),
+        403 => Some(MobileError::CallFailed(
+            "the call belongs to someone else (SIP 403)".into(),
+        )),
+        400 => Some(MobileError::CallFailed(
+            "the PBX did not take the call id (SIP 400)".into(),
+        )),
+        _ => None,
+    }
+}
+
 impl SipErrorBody {
     fn media_not_acceptable(&self) -> bool {
         self.error.as_deref() == Some("media_not_acceptable") || self.sip_status == Some(488)
@@ -1213,6 +1232,11 @@ impl GatewayClient {
                 let body: SipErrorBody = read_json_capped(resp).await.unwrap_or_default();
                 if body.media_not_acceptable() {
                     return Err(MakeCallFailure::MediaNotAcceptable);
+                }
+                if pull.is_some() {
+                    if let Some(error) = body.sip_status.and_then(pull_refusal) {
+                        return Err(MakeCallFailure::Error(error));
+                    }
                 }
             }
             return Err(MakeCallFailure::Error(status_error(

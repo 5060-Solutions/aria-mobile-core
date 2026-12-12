@@ -274,7 +274,7 @@ impl Rebinder {
     /// Audio is expected to stop until the new path carries it: report the
     /// call as recovering and play the reconnecting beep (see [`Recovery`]).
     pub fn begin_recovering(&self) {
-        self.recovery.begin();
+        self.recovery.begin_moving();
     }
 
     /// An SDP offer for the session's current socket: its codec only (the
@@ -1667,6 +1667,46 @@ pub fn handoff_chirp(sample_rate: u32) -> Vec<i16> {
     out
 }
 
+/// A cue in the [`Recovery`] slot: a repeating one, or the handoff chirp
+/// played once (generated at the first frame's rate).
+#[derive(Debug, Clone, PartialEq)]
+enum SlotCue {
+    Repeating(LocalCue),
+    Landed {
+        pcm: Option<(u32, Vec<i16>)>,
+        at: usize,
+    },
+}
+
+impl SlotCue {
+    fn landed() -> Self {
+        Self::Landed { pcm: None, at: 0 }
+    }
+
+    /// The next `samples`, or `None` once a one-shot cue has played.
+    fn frame(&mut self, samples: usize, sample_rate: u32) -> Option<Vec<i16>> {
+        match self {
+            Self::Repeating(cue) => Some(cue.frame(samples, sample_rate)),
+            Self::Landed { pcm, at } => {
+                if pcm.as_ref().is_none_or(|(rate, _)| *rate != sample_rate) {
+                    // A codec rate change mid-chirp restarts it at the new rate.
+                    *pcm = Some((sample_rate, handoff_chirp(sample_rate)));
+                    *at = 0;
+                }
+                let (_, chirp) = pcm.as_ref()?;
+                if *at >= chirp.len() {
+                    return None;
+                }
+                let end = (*at + samples).min(chirp.len());
+                let mut out = chirp[*at..end].to_vec();
+                out.resize(samples, 0);
+                *at = end;
+                Some(out)
+            }
+        }
+    }
+}
+
 /// Told when a call starts or stops recovering (`true`, then `false`).
 pub type RecoveryListener = Arc<dyn Fn(bool) + Send + Sync>;
 
@@ -1678,12 +1718,19 @@ pub type RecoveryListener = Arc<dyn Fn(bool) + Send + Sync>;
 ///
 /// The same slot carries the connecting tick of a pulled call, which ends
 /// the same way but is not reported.
+///
+/// When the audio that ends a pulled call's tick or a network change's
+/// recovery arrives, the handoff chirp plays once in the same slot: the
+/// handover has landed. A recovery that only silence started (no move)
+/// ends without it.
 #[derive(Clone)]
 pub(crate) struct Recovery {
     recovering: Arc<AtomicBool>,
     /// A cue is playing (or recovering): the per-packet check is one load.
     active: Arc<AtomicBool>,
-    cue: Arc<Mutex<Option<LocalCue>>>,
+    /// The first audio should play the landed chirp (a pull or a move).
+    landing: Arc<AtomicBool>,
+    cue: Arc<Mutex<Option<SlotCue>>>,
     listener: Arc<Mutex<Option<RecoveryListener>>>,
     /// The session's: nothing is reported once it has stopped.
     running: Arc<AtomicBool>,
@@ -1697,6 +1744,7 @@ impl Recovery {
         Self {
             recovering: Arc::default(),
             active: Arc::default(),
+            landing: Arc::default(),
             cue: Arc::default(),
             listener: Arc::default(),
             running,
@@ -1718,28 +1766,63 @@ impl Recovery {
         if self.recovering.swap(true, Ordering::AcqRel) {
             return;
         }
-        *locked(&self.cue) = Some(LocalCue::reconnecting());
+        *locked(&self.cue) = Some(SlotCue::Repeating(LocalCue::reconnecting()));
         self.active.store(true, Ordering::Release);
         log::info!("Call audio is being recovered");
         self.report(true);
     }
 
-    /// Play the connecting tick until the first packet.
+    /// Start recovering after the call's media moved (a network change):
+    /// as [`Self::begin`], and the first audio plays the landed chirp.
+    pub(crate) fn begin_moving(&self) {
+        self.landing.store(true, Ordering::Release);
+        self.begin();
+    }
+
+    /// Play the connecting tick until the first packet, then the landed
+    /// chirp.
     fn connecting(&self) {
         let mut cue = locked(&self.cue);
         if cue.is_none() {
-            *cue = Some(LocalCue::connecting());
+            *cue = Some(SlotCue::Repeating(LocalCue::connecting()));
         }
+        self.landing.store(true, Ordering::Release);
         self.active.store(true, Ordering::Release);
     }
 
-    /// An authenticated packet arrived (or the call went on hold): stop the
-    /// cue, and report `false` if it was recovering.
+    /// The call went on hold: stop any cue, the landed chirp included, and
+    /// report `false` if it was recovering.
     pub(crate) fn clear(&self) {
+        self.landing.store(false, Ordering::Release);
         if !self.active.swap(false, Ordering::AcqRel) {
             return;
         }
         *locked(&self.cue) = None;
+        self.recovered();
+    }
+
+    /// An authenticated packet arrived: stop the tick or beep, report
+    /// `false` if it was recovering, and play the landed chirp if a pull or
+    /// a move is what it waited for. A chirp already playing is left to end.
+    pub(crate) fn heard(&self) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut cue = locked(&self.cue);
+        if matches!(*cue, Some(SlotCue::Landed { .. })) {
+            return;
+        }
+        if self.landing.swap(false, Ordering::AcqRel) {
+            *cue = Some(SlotCue::landed());
+        } else {
+            *cue = None;
+            self.active.store(false, Ordering::Release);
+        }
+        drop(cue);
+        self.recovered();
+    }
+
+    fn recovered(&self) {
         if self.recovering.swap(false, Ordering::AcqRel) {
             log::info!("Call audio recovered");
             self.report(false);
@@ -1756,9 +1839,15 @@ impl Recovery {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
-        locked(&self.cue)
+        let mut slot = locked(&self.cue);
+        let frame = slot
             .as_mut()
-            .map(|cue| cue.frame(samples, sample_rate))
+            .and_then(|cue| cue.frame(samples, sample_rate));
+        if frame.is_none() && slot.take().is_some() {
+            // The landed chirp has played.
+            self.active.store(false, Ordering::Release);
+        }
+        frame
     }
 }
 
@@ -1804,7 +1893,7 @@ impl SilenceWatch {
     /// An authenticated packet arrived.
     fn heard(&mut self, now: std::time::Instant) {
         self.last = Some(now);
-        self.recovery.clear();
+        self.recovery.heard();
     }
 }
 
@@ -4688,6 +4777,69 @@ mod handover_tests {
         assert!(heard.lock().unwrap().is_empty());
     }
 
+    /// Everything the slot plays from now on, 20 ms frames at 8 kHz, up to
+    /// two seconds.
+    fn drain(r: &Recovery) -> Vec<i16> {
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            match r.cue_frame(160, 8000) {
+                Some(frame) => out.extend(frame),
+                None => break,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_pulled_call_chirps_once_when_its_audio_arrives() {
+        let (r, heard) = recovery();
+        r.connecting();
+        assert!(r.cue_frame(160, 8000).is_some());
+        r.heard();
+        // More packets while the chirp plays do not cut it short.
+        r.heard();
+        let pcm = drain(&r);
+        assert_eq!(pcm.len(), 2400, "300 ms, then nothing");
+        assert_eq!(bursts(&pcm).len(), 2);
+        assert!(r.cue_frame(160, 8000).is_none());
+        r.heard();
+        assert!(r.cue_frame(160, 8000).is_none(), "only once");
+        assert!(heard.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_network_move_chirps_when_its_audio_returns_and_silence_alone_does_not() {
+        let (r, heard) = recovery();
+        r.begin_moving();
+        r.heard();
+        assert!(!r.is_recovering());
+        assert_eq!(drain(&r).len(), 2400);
+        assert_eq!(*heard.lock().unwrap(), [true, false]);
+
+        // Recovering from silence (no move): the beep stops, no chirp.
+        r.begin();
+        r.heard();
+        assert!(r.cue_frame(160, 8000).is_none());
+    }
+
+    #[test]
+    fn hold_cuts_the_landed_chirp_and_the_landing() {
+        let (r, _) = recovery();
+        r.connecting();
+        r.heard();
+        assert!(r.cue_frame(160, 8000).is_some());
+        r.clear();
+        assert!(r.cue_frame(160, 8000).is_none());
+
+        r.connecting();
+        r.clear();
+        r.heard();
+        assert!(
+            r.cue_frame(160, 8000).is_none(),
+            "landing forgotten on hold"
+        );
+    }
+
     #[test]
     fn a_stopped_session_reports_nothing() {
         let running = Arc::new(AtomicBool::new(false));
@@ -4823,12 +4975,19 @@ mod handover_tests {
         }
         assert!(sent > 40, "{sent}");
 
-        // A packet from the peer ends it.
+        // A packet from the peer ends it, and the landed chirp (300 ms)
+        // plays once: the media moved, and its audio is back.
         let target = SocketAddr::from(([127, 0, 0, 1], session.local_port()));
+        let before = ears.loud_frames();
         peer.send_to(&pcmu(1), target).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!session.is_recovering());
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let after = ears.loud_frames();
+        assert!(
+            after >= before + 8,
+            "the landed chirp played: {before} -> {after}"
+        );
         tokio::time::sleep(Duration::from_millis(400)).await;
         session.stop();
         assert_eq!(ears.loud_frames(), after, "no beep once audio is back");

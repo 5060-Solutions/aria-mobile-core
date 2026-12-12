@@ -918,6 +918,15 @@ enum MobileError {
     /// both incoming or both outgoing. It needs one call this phone received
     /// and one it placed. Both calls stay up.
     "TransferUnsupported",
+    /// `pull_call`: the PBX has no such call to pull (SIP 404 "No Call To
+    /// Pull"). The call may be held by another node of a cluster, which only
+    /// the move API reaches: if `GET /api/v1/me/calls/active` still lists
+    /// it, fall back to `POST /api/v1/me/calls/{id}/move` with this device's
+    /// `registration_id`.
+    "NothingToPull",
+    /// `pull_call`: a transfer or another move of that call is under way
+    /// (SIP 491). Nothing changed; try again in a moment.
+    "PullBusy",
 };
 
 /// Why a setup link could not be used. The message is written for the user

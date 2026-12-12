@@ -7993,6 +7993,55 @@ mod tests {
         engine.hangup(info.call_id).unwrap();
     }
 
+    /// The PBX's pull refusals (docs/call-move.md) reach the app as errors
+    /// it can act on: 404 "No Call To Pull" falls back to the move API, 491
+    /// is retried. The same SIP statuses on an ordinary call stay
+    /// `CallFailed`.
+    #[test]
+    fn pull_refusals_are_told_apart_and_only_for_a_pull() {
+        let cases = [
+            (404, "NothingToPull"),
+            (481, "NothingToPull"),
+            (491, "PullBusy"),
+            (403, "CallFailed"),
+            (400, "CallFailed"),
+            (486, "CallFailed"),
+        ];
+        for (sip, expected) in cases {
+            let body = format!(r#"{{"error":"call_failed","sip_status":{sip}}}"#);
+            let gw = MockGateway::start(move |req| match req.path.as_str() {
+                "/v1/calls" => (502, body.clone()),
+                _ => (200, "{}".into()),
+            });
+            let (engine, recorder) = engine(&gw.base_url);
+            let id = new_outgoing_call_id();
+            let err = engine
+                .pull_call(id.clone(), "call-1".into(), registration().sip, vec![])
+                .unwrap_err();
+            let got = match err {
+                MobileError::NothingToPull => "NothingToPull",
+                MobileError::PullBusy => "PullBusy",
+                MobileError::CallFailed(_) => "CallFailed",
+                other => panic!("SIP {sip}: {other:?}"),
+            };
+            assert_eq!(got, expected, "SIP {sip}");
+            // The failed pull is closed like any failed call.
+            assert_eq!(
+                recorder.states().last().map(|s| s.state),
+                Some(CallState::Ended),
+                "SIP {sip}"
+            );
+            assert!(engine.get_calls().is_empty(), "SIP {sip}");
+
+            // An ordinary call refused with the same status is just failed.
+            let err = dial(&engine).unwrap_err();
+            assert!(
+                matches!(err, MobileError::CallFailed(_)),
+                "SIP {sip}: {err:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_malformed_pull_id_is_refused_before_anything_is_sent() {
         let gw = MockGateway::start(|_| (200, "{}".into()));

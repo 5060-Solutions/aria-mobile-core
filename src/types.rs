@@ -354,6 +354,14 @@ pub enum MobileError {
     /// this phone received with one it placed).
     #[error("Transfer unsupported: the PBX cannot join these two calls")]
     TransferUnsupported,
+    /// `pull_call`: no such call to pull on the node the INVITE reached
+    /// (SIP 404). The app falls back to the move API.
+    #[error("Nothing to pull: the PBX has no such call here")]
+    NothingToPull,
+    /// `pull_call`: a transfer or another move of the call is under way
+    /// (SIP 491).
+    #[error("Pull busy: the call is being transferred or moved")]
+    PullBusy,
 }
 
 impl From<reqwest::Error> for MobileError {
