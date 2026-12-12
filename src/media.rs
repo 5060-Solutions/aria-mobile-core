@@ -30,6 +30,19 @@ pub trait PlatformAudioBridge: Send + Sync + 'static {
     fn on_capture_audio(&self, sample_rate: u32, frame_size: u32) -> Vec<i16>;
 }
 
+/// A bridge with no audio: the microphone is always silent and playback is
+/// dropped. Used when a call starts before the app has set a real bridge, so
+/// RTP (silence) still goes out from the moment the call is answered.
+pub(crate) struct SilentBridge;
+
+impl PlatformAudioBridge for SilentBridge {
+    fn on_playback_audio(&self, _samples: Vec<i16>, _sample_rate: u32) {}
+
+    fn on_capture_audio(&self, _sample_rate: u32, _frame_size: u32) -> Vec<i16> {
+        Vec::new()
+    }
+}
+
 // ── Media Session ──────────────────────────────────────────────────────────
 
 /// Where decoded call audio is handed to the on-device AI, if it is running.
