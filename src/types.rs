@@ -368,11 +368,6 @@ pub enum MobileError {
     /// (SIP 491).
     #[error("Pull busy: the call is being transferred or moved")]
     PullBusy,
-    /// `pull_call`: the PBX hung the pulled call up because this device sent
-    /// no audio within about 4 s of answering (`no_media`); the call stayed
-    /// on the other device.
-    #[error("The other device did not connect audio, so the call stayed there")]
-    NoMedia,
 }
 
 impl From<reqwest::Error> for MobileError {

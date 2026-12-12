@@ -932,11 +932,6 @@ enum MobileError {
     /// `pull_call`: a transfer or another move of that call is under way
     /// (SIP 491). Nothing changed; try again in a moment.
     "PullBusy",
-    /// `pull_call`: the PBX hung the pulled call up because this device sent
-    /// no audio within about 4 s of answering (`no_media`); the call stayed
-    /// on the other device. Show "The other device didn't connect audio, so
-    /// the call stayed here".
-    "NoMedia",
 };
 
 /// Why a setup link could not be used. The message is written for the user

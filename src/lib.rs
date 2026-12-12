@@ -8104,28 +8104,38 @@ mod tests {
         }
     }
 
-    /// The PBX hung a pull up for want of audio: its own error, not a
-    /// generic failure.
+    /// A pulled call sends RTP as soon as `pull_call` returns, even with no
+    /// audio bridge set: the PBX hangs it up (`no_media`) if nothing arrives
+    /// within about 4 s of the ACK.
     #[test]
-    fn a_pull_the_pbx_dropped_for_no_media_says_so() {
-        let gw = MockGateway::start(|req| match req.path.as_str() {
-            "/v1/calls" => (502, r#"{"error":"no_media"}"#.into()),
+    fn a_pulled_call_sends_rtp_at_once_without_a_bridge() {
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = far.local_addr().unwrap().port();
+        let sdp = format!(
+            "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio {port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+        );
+        let body = serde_json::json!({"call_token": "tok-p", "sdp_answer": sdp}).to_string();
+        let gw = MockGateway::start(move |req| match req.path.as_str() {
+            "/v1/calls" => (200, body.clone()),
+            p if p.ends_with("/status") => (200, r#"{"status":"active"}"#.into()),
             _ => (200, "{}".into()),
         });
-        let (engine, _recorder) = engine(&gw.base_url);
-        let err = engine
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(None, Duration::ZERO);
+        let id = new_outgoing_call_id();
+        engine
             .pull_call(
-                new_outgoing_call_id(),
+                id.clone(),
                 "call-1".into(),
                 registration().sip,
-                vec![],
+                vec![AudioCodec::Pcmu],
             )
-            .unwrap_err();
-        assert!(matches!(err, MobileError::NoMedia), "{err:?}");
-        assert_eq!(
-            EndReason::from_gateway(Some("no_media"), EndReason::RemoteHangup),
-            EndReason::NoMedia
-        );
+            .unwrap();
+        far.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut buf = [0_u8; 2048];
+        assert!(far.recv_from(&mut buf).is_ok(), "no RTP within 500 ms");
+        engine.hangup(id).unwrap();
     }
 
     #[test]
