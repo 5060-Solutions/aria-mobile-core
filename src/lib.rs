@@ -104,6 +104,9 @@ pub trait MobileEventHandler: Send + Sync + 'static {
     fn on_media_stats(&self, call_id: String, stats: MediaStats);
     fn on_error(&self, context: String, message: String);
     fn on_auth_required(&self);
+    /// A live call's audio stopped arriving (`true`) or came back (`false`);
+    /// see the UDL. A no-op by default, so Rust hosts need not implement it.
+    fn on_media_recovering(&self, _call_id: String, _recovering: bool) {}
 }
 
 /// Active calls keyed by call_id, shared with the status-poll threads.
@@ -150,8 +153,36 @@ struct TransferLeg<'a> {
 const CALL_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// STUN budget when a live call's media moves to a new socket after a
-/// network change: shorter than at call setup, since audio is waiting.
-const REBIND_STUN_BUDGET: Duration = Duration::from_millis(1500);
+/// network change. It runs in parallel with the first re-offer, which
+/// carries the interface address, so audio does not wait for it.
+const REBIND_STUN_BUDGET: Duration = Duration::from_secs(3);
+
+/// How long answering a call (or pulling one) waits for STUN, when no
+/// public address is known from the push: barely, since the relay latches
+/// onto the first authenticated packet whatever the SDP says.
+const QUICK_STUN_GRACE: Duration = Duration::from_millis(300);
+
+/// How long a public address found by STUN is used for, on one network.
+const STUN_HINT_MAX_AGE: Duration = Duration::from_secs(120);
+
+/// How long an offer fetched by `handle_push_notification` is reused by
+/// `accept_incoming_call`, and how many are kept.
+const FETCHED_OFFER_MAX_AGE: Duration = Duration::from_secs(60);
+const FETCHED_OFFERS_KEPT: usize = 8;
+
+/// What a pull dials: the PBX's call-pull feature code, which with
+/// `X-Aria-Pull` pulls that call to the calling device.
+const PULL_TARGET: &str = "*11";
+
+/// Finds this device's public IP by STUN; a field so tests can stand in.
+type StunProbe = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// An offer fetched for a push: (offer, route, malformed originate, when).
+type FetchedOffer = (CallOffer, Route, bool, Instant);
 
 /// A live call whose gateway instance cannot be reached is ended (once,
 /// `Failed`) after this long if another instance answers meanwhile (the
@@ -416,6 +447,47 @@ fn end_call_locally(
     }
 }
 
+/// End a call that moved to another device (`EndReason::Moved`): taken out
+/// of the map at once, like any end, but its media is stopped, and `Ended`
+/// queued, only after the handoff chirp has played on the speaker (about
+/// 300 ms, on a thread of its own), so the app does not tear its audio down
+/// under the chirp. A held or conferenced call ends without the chirp. Returns whether this call did the teardown.
+fn end_moved_call(calls: &CallMap, events: &Arc<Dispatcher>, call_id: &str) -> bool {
+    let Some(mut call) = remove_call(
+        &mut calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        call_id,
+        events,
+    ) else {
+        return false;
+    };
+    let media = call.media.take();
+    if let Some(media) = &media {
+        media.set_recorder(None);
+    }
+    // An ended call reports no more recovering (its `Ended` closes it).
+    if let Some(media) = &media {
+        media.set_recovery_listener(None);
+    }
+    // The poll and the recording stop now; the media is not in the call.
+    // A held or conferenced call does not own the speaker: no chirp over
+    // the call that does.
+    let chirp = !call.info.on_hold && !call.info.in_conference;
+    stop_call(&mut call);
+    let events = Arc::clone(events);
+    std::thread::spawn(move || {
+        if let Some(media) = media {
+            if chirp {
+                media.play_handoff_chirp();
+            }
+            media.stop();
+        }
+        emit_ended(&events, &call, EndReason::Moved);
+    });
+    true
+}
+
 /// Put a connected call on or off hold here (no re-INVITE): its media and its
 /// reported state. Returns whether its hold state changed; the caller queues
 /// the event.
@@ -583,8 +655,20 @@ pub struct AriaMobileEngine {
     /// (`INSTANCE_LOST_AFTER`, `INSTANCE_LOST_ALONE_AFTER`); fields so tests
     /// can shorten them.
     instance_lost_after: (Duration, Duration),
-    /// Advertise this address in a re-offer instead of asking STUN (tests).
-    advertise_override: Option<String>,
+    /// Finds the public IP (STUN); see [`StunProbe`].
+    stun_probe: StunProbe,
+    /// Leave a call's media alone on a network change that kept its path
+    /// (see `Rebinder::path_unchanged`). A field so tests on one machine,
+    /// whose route never changes, can move media anyway.
+    keep_unchanged_path: bool,
+    /// The public IP STUN found last, on which network (`network_epoch`)
+    /// and when; reused to answer and pull calls without waiting.
+    stun_hint: Arc<Mutex<Option<(String, u64, Instant)>>>,
+    /// Counts network changes, so a STUN answer from before one is not kept.
+    network_epoch: Arc<AtomicU64>,
+    /// Offers fetched by `handle_push_notification`, by call token, for
+    /// `accept_incoming_call` to reuse.
+    fetched_offers: Mutex<HashMap<String, FetchedOffer>>,
     /// Network-change heartbeats: at most one in flight, latest wins.
     heartbeat: Arc<Mutex<HeartbeatState>>,
     /// On-device AI, created by `ai_init`. `None` until a host asks for it, so
@@ -711,6 +795,24 @@ fn outgoing_client_ref(call_id: &str) -> Option<&str> {
     valid.then_some(client_ref)
 }
 
+/// Whether `id` may be sent as a call to pull: 1-128 characters of
+/// `[A-Za-z0-9_.:-]`, the gateway's rule for `pull`.
+fn valid_pull_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+/// `advertise`, or the address of the interface that routes to the
+/// internet when it is `None`.
+async fn advertise_or_interface(advertise: Option<String>) -> String {
+    match advertise {
+        Some(ip) => ip,
+        None => media::local_interface_ip_towards(None).await,
+    }
+}
+
 /// A fresh outgoing call_id for `make_call_with_id`.
 fn new_outgoing_call_id() -> String {
     format!("outgoing-{}", uuid::Uuid::new_v4().as_simple())
@@ -806,7 +908,11 @@ impl AriaMobileEngine {
             registrar,
             rebind_stun_budget: REBIND_STUN_BUDGET,
             instance_lost_after: (INSTANCE_LOST_AFTER, INSTANCE_LOST_ALONE_AFTER),
-            advertise_override: None,
+            stun_probe: Arc::new(|| Box::pin(media::stun_public_ip())),
+            keep_unchanged_path: true,
+            stun_hint: Arc::default(),
+            network_epoch: Arc::default(),
+            fetched_offers: Mutex::new(HashMap::new()),
             audio_bridge: RwLock::new(None),
             calls: Arc::new(Mutex::new(HashMap::new())),
             pending_incoming: Arc::new(Mutex::new(HashMap::new())),
@@ -989,10 +1095,16 @@ impl AriaMobileEngine {
         let rt = runtime();
         rt.block_on(async {
             let token = self.auth.token()?;
-            let (offer, route, _) = self
+            let (offer, route, malformed) = self
                 .gateway
                 .get_call_offer(&token, &payload.call_token)
                 .await?;
+
+            // Kept for the accept, which then sends its answer without
+            // fetching the offer again; and the public address is looked up
+            // now, while the call rings, so the answer need not wait for it.
+            self.keep_fetched_offer(&offer, &route, malformed);
+            self.warm_stun();
 
             // Watch for the caller giving up before the user answers. A push
             // can be delivered more than once for the same call; only one
@@ -1019,9 +1131,12 @@ impl AriaMobileEngine {
 
             // Get the call offer to know what codecs the remote supports. The
             // instance that returns it holds the call, so the accept, the
-            // status poll and everything after go there.
-            let (offer, route, malformed_originate) =
-                self.gateway.get_call_offer(&token, &call_token).await?;
+            // status poll and everything after go there. The push fetched
+            // it already, normally: that copy is used.
+            let (offer, route, malformed_originate) = match self.take_fetched_offer(&call_token) {
+                Some(fetched) => fetched,
+                None => self.gateway.get_call_offer(&token, &call_token).await?,
+            };
 
             // An originate marker that was present but unusable: never
             // answer it as an ordinary call with real media.
@@ -1055,12 +1170,94 @@ impl AriaMobileEngine {
                 return answered;
             }
 
+            let advertise = self.quick_public_ip().await;
             let (media_session, sdp_answer) =
-                media::create_answer_session(&offer.sdp_offer, &codecs).await?;
+                media::create_answer_session(&offer.sdp_offer, &codecs, advertise).await?;
 
             self.answer_offer(&token, offer, route, Some(media_session), sdp_answer)
                 .await
         })
+    }
+
+    /// Keep an offer fetched for a push, for `accept_incoming_call`.
+    fn keep_fetched_offer(&self, offer: &CallOffer, route: &Route, malformed: bool) {
+        let mut kept = self
+            .fetched_offers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|_, (_, _, _, at)| at.elapsed() < FETCHED_OFFER_MAX_AGE);
+        while kept.len() >= FETCHED_OFFERS_KEPT {
+            let Some(oldest) = kept
+                .iter()
+                .min_by_key(|(_, (_, _, _, at))| *at)
+                .map(|(token, _)| token.clone())
+            else {
+                break;
+            };
+            kept.remove(&oldest);
+        }
+        kept.insert(
+            offer.call_token.clone(),
+            (offer.clone(), route.clone(), malformed, Instant::now()),
+        );
+    }
+
+    /// The offer a push fetched for `call_token`, if it is recent; used once.
+    fn take_fetched_offer(&self, call_token: &str) -> Option<(CallOffer, Route, bool)> {
+        let (offer, route, malformed, at) = self
+            .fetched_offers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(call_token)?;
+        (at.elapsed() < FETCHED_OFFER_MAX_AGE).then_some((offer, route, malformed))
+    }
+
+    /// The public IP STUN found on the current network, if recent.
+    fn fresh_stun_hint(&self) -> Option<String> {
+        let epoch = self.network_epoch.load(Ordering::Acquire);
+        self.stun_hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(_, on, at)| *on == epoch && at.elapsed() < STUN_HINT_MAX_AGE)
+            .map(|(ip, _, _)| ip.clone())
+    }
+
+    /// Look the public IP up in the background, unless it is known.
+    fn warm_stun(&self) {
+        if self.fresh_stun_hint().is_some() {
+            return;
+        }
+        let probe = Arc::clone(&self.stun_probe);
+        let hint = Arc::clone(&self.stun_hint);
+        let epoch = Arc::clone(&self.network_epoch);
+        let budget = self.rebind_stun_budget;
+        runtime().spawn(async move {
+            let started = epoch.load(Ordering::Acquire);
+            if let Ok(Some(ip)) = tokio::time::timeout(budget, probe()).await {
+                remember_public_ip(&hint, &epoch, started, ip);
+            }
+        });
+    }
+
+    /// The public IP to advertise for a call being answered or pulled now:
+    /// the one already known, or what STUN finds within
+    /// [`QUICK_STUN_GRACE`]; `None` (advertise the interface address)
+    /// otherwise. The lookup carries on in the background for the next call.
+    async fn quick_public_ip(&self) -> Option<String> {
+        if let Some(ip) = self.fresh_stun_hint() {
+            return Some(ip);
+        }
+        self.warm_stun();
+        let deadline = Instant::now() + QUICK_STUN_GRACE;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Some(ip) = self.fresh_stun_hint() {
+                return Some(ip);
+            }
+        }
+        log::info!("No public address yet; advertising the interface address");
+        None
     }
 
     fn remember_originate(&self, call_token: &str, marker: OriginateMarker, route: Route) {
@@ -1180,6 +1377,11 @@ impl AriaMobileEngine {
     /// the media session exists but has no audio in either direction.
     fn start_media(&self, media: Option<&media::MobileMediaSession>, call_id: &str) {
         let Some(media) = media else { return };
+        let events = Arc::clone(&self.events);
+        let id = call_id.to_string();
+        media.set_recovery_listener(Some(Arc::new(move |recovering| {
+            events.media_recovering(id.clone(), recovering);
+        })));
         match self
             .audio_bridge
             .read()
@@ -1246,6 +1448,25 @@ impl AriaMobileEngine {
             }
         };
 
+        // RTP goes out as soon as the answer exists, not once the gateway
+        // has confirmed the accept: the relay latches onto it and the NAT
+        // opens meanwhile. Held (silence out, nothing played) while another
+        // call has the speaker; it comes off hold below, once that call is.
+        if let Some(media) = &media {
+            let other_unheld = self
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .any(|c| c.info.state == CallState::Connected && !c.info.on_hold);
+            media.set_hold(other_unheld);
+            if offer.move_id.is_some() && !other_unheld {
+                // A call moved here: chirp when its audio arrives.
+                media.arm_landing_cue();
+            }
+            self.start_media(Some(media), &call_id);
+        }
+
         match self
             .gateway
             .accept_call(&route, token, &call_token, &sdp_answer)
@@ -1303,11 +1524,13 @@ impl AriaMobileEngine {
                 }
             });
             if connected {
-                // Started only now that the other calls are held, so two
-                // calls never share the speaker and microphone. (The remote
-                // RTP address was set by `create_answer_session` from the
-                // caller's SDP offer.)
-                self.start_media(media.as_ref(), &call_id);
+                // Off hold only now that the other calls are held, so two
+                // calls never share the speaker and microphone. (Media was
+                // started before the accept; the remote RTP address was set
+                // by `create_answer_session` from the caller's SDP offer.)
+                if let Some(media) = &media {
+                    media.set_hold(false);
+                }
                 calls.insert(
                     call_id.clone(),
                     ActiveCallState {
@@ -1411,6 +1634,50 @@ impl AriaMobileEngine {
                 Ok((Some(media_session), sdp_offer))
             };
             self.dial(call_id, uri, credentials, offer).await
+        })
+    }
+
+    /// "Move here": pull the user's call `pull_call_id` from another of
+    /// their devices to this one, as an outgoing call to `*11` under
+    /// `call_id`. See the UDL.
+    pub fn pull_call(
+        &self,
+        call_id: String,
+        pull_call_id: String,
+        credentials: SipCredentials,
+        preferred_codecs: Vec<AudioCodec>,
+    ) -> Result<CallInfo, MobileError> {
+        if !valid_pull_id(&pull_call_id) {
+            log::warn!("Refusing to pull a call with a malformed id");
+            return Err(MobileError::InvalidState);
+        }
+        let codecs = if preferred_codecs.is_empty() {
+            self.codec_prefs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        } else {
+            preferred_codecs
+        };
+        runtime().block_on(async {
+            // The audio is waiting on the other device: no STUN wait.
+            let offer = async {
+                let advertise = self.quick_public_ip().await;
+                let (media_session, sdp_offer) = media::create_offer_session_at(
+                    &codecs,
+                    Some(advertise_or_interface(advertise).await),
+                )
+                .await?;
+                Ok((Some(media_session), sdp_offer))
+            };
+            self.place_call(
+                call_id,
+                PULL_TARGET.to_string(),
+                credentials,
+                Some(pull_call_id),
+                offer,
+            )
+            .await
         })
     }
 
@@ -1560,6 +1827,22 @@ impl AriaMobileEngine {
             Output = Result<(Option<media::MobileMediaSession>, String), MobileError>,
         >,
     ) -> Result<CallInfo, MobileError> {
+        self.place_call(call_id, uri, credentials, None, offer)
+            .await
+    }
+
+    /// [`Self::dial`], pulling the call `pull` to this device when given
+    /// (see `pull_call`).
+    async fn place_call(
+        &self,
+        call_id: String,
+        uri: String,
+        credentials: SipCredentials,
+        pull: Option<String>,
+        offer: impl std::future::Future<
+            Output = Result<(Option<media::MobileMediaSession>, String), MobileError>,
+        >,
+    ) -> Result<CallInfo, MobileError> {
         let (
             token,
             ReservedOutgoing {
@@ -1637,11 +1920,13 @@ impl AriaMobileEngine {
         let gateway = Arc::clone(&self.gateway);
         let registrar = Arc::clone(&self.registrar);
         let destination = uri.clone();
+        let pulling = pull.is_some();
         let mut request = tokio::spawn(async move {
             let place = |sdp_offer: String| {
                 let (gateway, token, destination, credentials) =
                     (&gateway, &token, &destination, &credentials);
                 let (client_ref, attempt, pin) = (&client_ref, &attempt, pin.as_ref());
+                let pull = pull.as_deref();
                 async move {
                     gateway
                         .make_call_detailed(
@@ -1653,6 +1938,7 @@ impl AriaMobileEngine {
                                 client_ref,
                                 attempt,
                                 pin,
+                                pull,
                             },
                         )
                         .await
@@ -1785,6 +2071,10 @@ impl AriaMobileEngine {
                 // calls never share the speaker and microphone.
                 hold_others(&mut calls, &call_id, &self.events);
                 self.start_media(media.as_ref(), &call_id);
+                if let (Some(media), true) = (&media, pulling) {
+                    // Until the pulled call's audio arrives.
+                    media.start_connecting_cue();
+                }
                 calls.insert(
                     call_id.clone(),
                     ActiveCallState {
@@ -2728,7 +3018,12 @@ impl AriaMobileEngine {
                 status.reason,
             );
             let reason = EndReason::from_gateway(status.reason.as_deref(), EndReason::RemoteHangup);
-            if end_call_locally(&calls, &handler, &call_id, reason) {
+            let ended = if reason == EndReason::Moved {
+                end_moved_call(&calls, &handler, &call_id)
+            } else {
+                end_call_locally(&calls, &handler, &call_id, reason)
+            };
+            if ended {
                 let mut ended = remote_ended
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3167,11 +3462,16 @@ impl AriaMobileEngine {
     /// it once more after the current pass, not once per change):
     ///
     /// 1. Every live call is moved at once: its RTP socket is rebound on the
-    ///    interface that now routes, STUN finds its public address (1.5 s at
-    ///    most), audio is sent from the new socket from the next 20 ms frame,
-    ///    and the gateway is asked (`POST /v1/calls/{token}/media`) to
-    ///    re-INVITE the PBX with the new address. The call is never ended by
-    ///    this, whatever the outcome.
+    ///    interface that now routes and swapped in (audio goes out from it
+    ///    from the next 20 ms frame), and the gateway is asked
+    ///    (`POST /v1/calls/{token}/media`, failing fast and retried) to
+    ///    re-INVITE the PBX with the interface address. STUN runs in
+    ///    parallel; a different public address is offered in a second
+    ///    re-INVITE. An unheld call reports `on_media_recovering` and beeps
+    ///    until audio is back. A newer change supersedes a call's move in
+    ///    progress. The call is never ended by this, whatever the outcome.
+    ///
+    /// Pooled gateway connections are dropped first.
     /// 2. The gateway's SRV name is looked up again.
     /// 3. The registration is checked with a heartbeat on the instance
     ///    holding it: registered again if that instance no longer knows the
@@ -3182,6 +3482,9 @@ impl AriaMobileEngine {
     ///    `set_gateway_token`).
     pub fn notify_network_change(&self) {
         log::info!("Network change detected by platform");
+        // Connections pooled over the old network may be dead but not
+        // closed; a request sent on one would wait out its timeout.
+        self.gateway.reset_connections();
         self.request_recovery(true);
     }
 
@@ -3213,10 +3516,16 @@ impl AriaMobileEngine {
         }
     }
 
-    /// Rebind every live call's media and send its new address to the
-    /// gateway, each call in its own task.
+    /// Move every live call's media to the new network, each call in its
+    /// own task (see [`move_call_media`]).
     fn move_live_media(&self) {
-        let live: Vec<(String, media::Rebinder, Route, String)> = self
+        // The public address is the new network's now.
+        self.network_epoch.fetch_add(1, Ordering::AcqRel);
+        *self
+            .stun_hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let live: Vec<(String, media::Rebinder, Route, String, bool)> = self
             .calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3227,47 +3536,163 @@ impl AriaMobileEngine {
                     c.media.as_ref()?.rebinder(),
                     c.route.clone(),
                     c.call_token.clone()?,
+                    c.info.on_hold,
                 ))
             })
             .collect();
-        for (call_id, rebinder, route, call_token) in live {
-            let gateway = Arc::clone(&self.gateway);
-            let auth = Arc::clone(&self.auth);
-            let events = Arc::clone(&self.events);
-            let calls = Arc::clone(&self.calls);
+        for (call_id, rebinder, route, call_token, held) in live {
+            // Started here, in order, so a later change supersedes it.
+            let pass = rebinder.begin_pass();
+            let mover = MediaMove {
+                gateway: Arc::clone(&self.gateway),
+                auth: Arc::clone(&self.auth),
+                events: Arc::clone(&self.events),
+                calls: Arc::clone(&self.calls),
+                call_id,
+                route,
+                call_token,
+                rebinder,
+                keep_unchanged_path: self.keep_unchanged_path,
+            };
+            let probe = Arc::clone(&self.stun_probe);
             let budget = self.rebind_stun_budget;
-            let advertise = self.advertise_override.clone();
+            let hint = Arc::clone(&self.stun_hint);
+            let epoch = Arc::clone(&self.network_epoch);
             runtime().spawn(async move {
-                let (port, ip) = match rebinder.rebind(budget, advertise).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::warn!("Could not rebind media of {call_id}: {e}");
-                        return;
-                    }
-                };
-                let sdp = rebinder.reoffer_sdp(&ip, port);
-                let (token, generation) = auth.snapshot();
-                match gateway
-                    .update_media(&route, &token, &call_token, &sdp)
-                    .await
-                {
-                    Ok(answer) => {
-                        let encrypted = rebinder.apply_answer(&answer);
-                        log::info!(
-                            "Media of {call_id} moved to {ip}:{port} (encrypted: {encrypted})"
-                        );
-                        report_encryption(&calls, &events, &call_id, encrypted);
-                    }
-                    Err(MobileError::AuthenticationError) => {
-                        report_auth_rejected(&auth, &events, generation);
-                    }
-                    Err(e) => log::warn!(
-                        "Gateway did not move the media of {call_id} ({e}); \
-                         audio continues if the PBX follows the new source"
-                    ),
-                }
+                move_call_media(mover, pass, held, probe, budget, hint, epoch).await;
             });
         }
+    }
+}
+
+/// What moving one call's media needs.
+struct MediaMove {
+    gateway: Arc<gateway_client::GatewayClient>,
+    auth: Arc<auth::GatewayAuth>,
+    events: Arc<Dispatcher>,
+    calls: CallMap,
+    call_id: String,
+    route: Route,
+    call_token: String,
+    rebinder: media::Rebinder,
+    keep_unchanged_path: bool,
+}
+
+impl MediaMove {
+    /// Offer `ip`:`port` to the PBX through the gateway and apply its
+    /// answer. False when a later pass superseded this one meanwhile (the
+    /// request is abandoned and nothing is applied).
+    async fn reoffer(&self, pass: &mut media::RebindPass, ip: &str, port: u16) -> bool {
+        let sdp = self.rebinder.reoffer_sdp(ip, port);
+        let (token, generation) = self.auth.snapshot();
+        let sent = self
+            .gateway
+            .update_media(&self.route, &token, &self.call_token, &sdp);
+        let Some(outcome) = pass.unless_superseded(sent).await else {
+            return false;
+        };
+        let call_id = &self.call_id;
+        match outcome {
+            Ok(answer) => {
+                if pass.superseded() {
+                    return false;
+                }
+                let encrypted = self.rebinder.apply_answer(&answer);
+                log::info!("Media of {call_id} moved to {ip}:{port} (encrypted: {encrypted})");
+                report_encryption(&self.calls, &self.events, call_id, encrypted);
+            }
+            Err(MobileError::AuthenticationError) => {
+                report_auth_rejected(&self.auth, &self.events, generation);
+            }
+            Err(e) => log::warn!(
+                "Gateway did not move the media of {call_id} ({e}); \
+                 audio continues if the PBX follows the new source"
+            ),
+        }
+        true
+    }
+}
+
+/// Move one call's media to the network that now routes, for `pass`.
+///
+/// 1. Wait for this call's earlier pass, if any, to finish (or give up:
+///    this one supersedes it); skip if a later pass has started already.
+/// 2. Report an unheld call recovering (`on_media_recovering`, the beep).
+/// 3. Bind a new socket and swap it in at once.
+/// 4. Re-offer with the interface address straight away, while STUN looks
+///    for the public address in parallel (up to `budget`).
+/// 5. Re-offer again with the public address only if it differs.
+///
+/// The call is never ended by this, whatever the outcome.
+/// How long a call's media move waits for a burst of network changes to
+/// settle; a later change in that time supersedes it.
+const REBIND_SETTLE: Duration = Duration::from_millis(150);
+
+async fn move_call_media(
+    mover: MediaMove,
+    mut pass: media::RebindPass,
+    held: bool,
+    probe: StunProbe,
+    budget: Duration,
+    hint: Arc<Mutex<Option<(String, u64, Instant)>>>,
+    epoch: Arc<AtomicU64>,
+) {
+    let _turn = mover.rebinder.turn().await;
+    // Platforms report a network change as a burst of callbacks: let it
+    // settle, so the burst moves the media once.
+    tokio::time::sleep(REBIND_SETTLE).await;
+    if pass.superseded() {
+        return;
+    }
+    let call_id = &mover.call_id;
+    if mover.keep_unchanged_path && mover.rebinder.path_unchanged().await {
+        log::info!("Media of {call_id} still arrives on the same route; not moving it");
+        return;
+    }
+    if !held {
+        mover.rebinder.begin_recovering();
+    }
+    let (port, ip) = match mover.rebinder.rebind().await {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("Could not rebind media of {call_id}: {e}");
+            return;
+        }
+    };
+    let started = epoch.load(Ordering::Acquire);
+    let stun = runtime().spawn(async move { tokio::time::timeout(budget, probe()).await });
+    if !mover.reoffer(&mut pass, &ip, port).await {
+        stun.abort();
+        return;
+    }
+    let public = match pass.unless_superseded(stun).await {
+        None => return,
+        Some(Ok(Ok(Some(public)))) => public,
+        Some(_) => {
+            log::info!("STUN found no public address for {call_id}; the interface address stands");
+            return;
+        }
+    };
+    remember_public_ip(&hint, &epoch, started, public.clone());
+    if public != ip {
+        log::info!("Public address of {call_id} is {public}, not {ip}; offering it");
+        mover.reoffer(&mut pass, &public, port).await;
+    }
+}
+
+/// Keep `ip` as the public address STUN found, unless the network changed
+/// since the lookup started (`started` is the epoch then).
+fn remember_public_ip(
+    hint: &Mutex<Option<(String, u64, Instant)>>,
+    epoch: &AtomicU64,
+    started: u64,
+    ip: String,
+) {
+    let mut hint = hint
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if epoch.load(Ordering::Acquire) == started {
+        *hint = Some((ip, started, Instant::now()));
     }
 }
 
@@ -3438,6 +3863,8 @@ mod tests {
         states: Arc<Mutex<Vec<CallInfo>>>,
         auth_required: Arc<Mutex<u32>>,
         errors: Arc<Mutex<Vec<(String, String)>>>,
+        /// `on_media_recovering` calls, in order.
+        recovering: Arc<Mutex<Vec<(String, bool)>>>,
         /// Flushed before reading, since events are delivered on the
         /// dispatch thread. Weak, so the engine's handler slot holding this
         /// recorder does not keep the dispatcher alive.
@@ -3497,6 +3924,9 @@ mod tests {
         }
         fn on_auth_required(&self) {
             *self.auth_required.lock().unwrap() += 1;
+        }
+        fn on_media_recovering(&self, call_id: String, recovering: bool) {
+            self.recovering.lock().unwrap().push((call_id, recovering));
         }
     }
 
@@ -4668,6 +5098,8 @@ mod tests {
             (Some("no_ack"), RemoteHangup, Failed),
             (Some("held_for_you"), RemoteHangup, HeldForYou),
             (Some("held_for_you"), CallerCancelled, HeldForYou),
+            (Some("moved"), RemoteHangup, Moved),
+            (Some("moved"), CallerCancelled, Moved),
             (Some("something_new"), RemoteHangup, RemoteHangup),
             (None, CallerCancelled, CallerCancelled),
         ] {
@@ -7144,5 +7576,579 @@ mod tests {
         );
         read_wav(&path);
         let _ = std::fs::remove_file(path);
+    }
+
+    // ── Handover: network changes, answering fast, pull and move ──────────
+
+    /// A bridge with a silent microphone that counts loud speaker frames.
+    #[derive(Default)]
+    struct Speaker {
+        loud: AtomicU64,
+    }
+
+    impl media::PlatformAudioBridge for Speaker {
+        fn on_playback_audio(&self, samples: Vec<i16>, _: u32) {
+            if samples.iter().any(|s| s.unsigned_abs() > 1000) {
+                self.loud.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn on_capture_audio(&self, _: u32, frame_size: u32) -> Vec<i16> {
+            vec![0; frame_size as usize]
+        }
+    }
+
+    /// Give call `call_id` a media session sending to `remote`, not started.
+    fn attach_media(engine: &AriaMobileEngine, call_id: &str, remote: std::net::SocketAddr) {
+        let session = runtime()
+            .block_on(media::MobileMediaSession::new(remote, AudioCodec::Pcmu))
+            .unwrap();
+        engine.calls.lock().unwrap().get_mut(call_id).unwrap().media = Some(session);
+    }
+
+    fn port_of(engine: &AriaMobileEngine, call_id: &str) -> u16 {
+        engine.calls.lock().unwrap()[call_id]
+            .media
+            .as_ref()
+            .unwrap()
+            .local_port()
+    }
+
+    fn media_bodies(gw: &MockGateway) -> Vec<String> {
+        gw.requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/media"))
+            .map(|r| {
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                v["sdp"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    fn media_answer(port: u16) -> (u16, String) {
+        (
+            200,
+            serde_json::json!({
+                "sdp_answer": format!(
+                    "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio {port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+                ),
+            })
+            .to_string(),
+        )
+    }
+
+    fn stun_answering(ip: Option<&'static str>, after: Duration) -> StunProbe {
+        Arc::new(move || {
+            Box::pin(async move {
+                tokio::time::sleep(after).await;
+                ip.map(str::to_string)
+            })
+        })
+    }
+
+    /// The new socket is in and re-offered with the interface address long
+    /// before STUN answers; the public address STUN then finds is offered
+    /// in a second re-offer, on the same port.
+    #[test]
+    fn a_network_change_swaps_before_stun_and_reoffers_a_different_public_address() {
+        let gw = MockGateway::start(|req| {
+            if req.path.ends_with("/media") {
+                media_answer(5004)
+            } else {
+                (200, r#"{"status":"active"}"#.into())
+            }
+        });
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(Some("203.0.113.9"), Duration::from_millis(600));
+        insert_call(&engine, "c1", "tok-1");
+        attach_media(&engine, "c1", "127.0.0.1:5004".parse().unwrap());
+        let before = port_of(&engine, "c1");
+
+        let started = Instant::now();
+        engine.move_live_media();
+        assert!(eventually(|| !media_bodies(&gw).is_empty()));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the first re-offer waited for STUN: {:?}",
+            started.elapsed()
+        );
+        let port = port_of(&engine, "c1");
+        assert_ne!(port, before);
+        let first = &media_bodies(&gw)[0];
+        assert!(first.contains("c=IN IP4 127.0.0.1"), "{first}");
+        assert!(first.contains(&format!("m=audio {port} ")), "{first}");
+
+        assert!(eventually(|| media_bodies(&gw).len() >= 2));
+        let second = &media_bodies(&gw)[1];
+        assert!(second.contains("c=IN IP4 203.0.113.9"), "{second}");
+        assert!(second.contains(&format!("m=audio {port} ")), "{second}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(media_bodies(&gw).len(), 2);
+        // Kept for the next answer on this network.
+        assert_eq!(engine.fresh_stun_hint().as_deref(), Some("203.0.113.9"));
+    }
+
+    /// No NAT (STUN says what the interface says): one re-offer only.
+    #[test]
+    fn a_public_address_equal_to_the_interface_is_not_reoffered() {
+        let gw = MockGateway::start(|req| {
+            if req.path.ends_with("/media") {
+                media_answer(5004)
+            } else {
+                (200, r#"{"status":"active"}"#.into())
+            }
+        });
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(Some("127.0.0.1"), Duration::from_millis(50));
+        insert_call(&engine, "c1", "tok-1");
+        attach_media(&engine, "c1", "127.0.0.1:5004".parse().unwrap());
+        engine.move_live_media();
+        assert!(eventually(|| !media_bodies(&gw).is_empty()));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(media_bodies(&gw).len(), 1);
+    }
+
+    /// A second network change while the first move's re-offer is still in
+    /// flight: the first is abandoned and its late answer never applied,
+    /// and the call ends up on the second socket, as its re-offer says.
+    #[test]
+    fn a_newer_network_change_supersedes_a_move_in_flight() {
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let arrived_tx = Mutex::new(arrived_tx);
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let gw = MockGateway::start(move |req| {
+            if !req.path.ends_with("/media") {
+                return (200, r#"{"status":"active"}"#.into());
+            }
+            let i = n.fetch_add(1, Ordering::SeqCst);
+            let _ = arrived_tx.lock().unwrap().send(i);
+            if i == 0 {
+                std::thread::sleep(Duration::from_millis(600));
+                media_answer(1111)
+            } else {
+                media_answer(2222)
+            }
+        });
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(None, Duration::ZERO);
+        insert_call(&engine, "c1", "tok-1");
+        attach_media(&engine, "c1", "127.0.0.1:5004".parse().unwrap());
+
+        engine.move_live_media();
+        assert_eq!(arrived_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        let first_port = port_of(&engine, "c1");
+        engine.move_live_media();
+        assert_eq!(arrived_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        let second_port = port_of(&engine, "c1");
+        assert_ne!(first_port, second_port);
+
+        // Past the first answer's arrival, had it not been abandoned.
+        std::thread::sleep(Duration::from_millis(900));
+        let media = engine.calls.lock().unwrap()["c1"]
+            .media
+            .as_ref()
+            .map(media::MobileMediaSession::remote)
+            .unwrap();
+        assert_eq!(media.port(), 2222, "the newer answer stands");
+        assert_eq!(port_of(&engine, "c1"), second_port);
+        // (The mock records a request once it has answered it.)
+        let bodies = media_bodies(&gw);
+        assert_eq!(bodies.len(), 2, "no re-offer after the newer one");
+        for port in [first_port, second_port] {
+            let m = format!("m=audio {port} ");
+            assert!(bodies.iter().any(|b| b.contains(&m)), "{port}");
+        }
+    }
+
+    /// A moved call reports recovering, beeps, and reports recovered at the
+    /// first packet on its new socket.
+    #[test]
+    fn a_moved_call_reports_recovering_until_audio_returns() {
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_port = peer.local_addr().unwrap().port();
+        let gw = MockGateway::start(move |req| {
+            if req.path.ends_with("/media") {
+                media_answer(peer_port)
+            } else {
+                (200, r#"{"status":"active"}"#.into())
+            }
+        });
+        let (mut engine, recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(None, Duration::ZERO);
+        let speaker = Arc::new(Speaker::default());
+        engine.set_audio_bridge(Box::new(ArcBridge(Arc::clone(&speaker))));
+        insert_call(&engine, "c1", "tok-1");
+        attach_media(&engine, "c1", peer.local_addr().unwrap());
+        {
+            let calls = engine.calls.lock().unwrap();
+            engine.start_media(calls["c1"].media.as_ref(), "c1");
+        }
+
+        engine.move_live_media();
+        assert!(eventually(|| {
+            recorder.flush();
+            *recorder.recovering.lock().unwrap() == [("c1".to_string(), true)]
+        }));
+        assert!(eventually(|| speaker.loud.load(Ordering::SeqCst) > 0));
+        assert!(eventually(|| !media_bodies(&gw).is_empty()));
+
+        let mut packet = rtp_engine::rtp::RtpHeader::new(0, 1, 160, 0x42).to_bytes();
+        packet.extend([0xFF_u8; 160]);
+        let to = std::net::SocketAddr::from(([127, 0, 0, 1], port_of(&engine, "c1")));
+        peer.send_to(&packet, to).unwrap();
+        assert!(eventually(|| {
+            recorder.flush();
+            recorder.recovering.lock().unwrap().len() == 2
+        }));
+        assert_eq!(
+            *recorder.recovering.lock().unwrap(),
+            [("c1".to_string(), true), ("c1".to_string(), false)]
+        );
+        engine.hangup("c1".into()).unwrap();
+    }
+
+    /// `Box<dyn PlatformAudioBridge>` for a shared `Speaker`.
+    struct ArcBridge(Arc<Speaker>);
+
+    impl media::PlatformAudioBridge for ArcBridge {
+        fn on_playback_audio(&self, samples: Vec<i16>, rate: u32) {
+            self.0.on_playback_audio(samples, rate);
+        }
+        fn on_capture_audio(&self, rate: u32, frame_size: u32) -> Vec<i16> {
+            self.0.on_capture_audio(rate, frame_size)
+        }
+    }
+
+    /// An offered call whose media is the UDP socket `media_port`.
+    fn incoming_offer_json(token: &str, media_port: u16) -> String {
+        serde_json::json!({
+            "call_token": token,
+            "caller_uri": "sip:2000@pbx.example.com",
+            "caller_name": null,
+            "sdp_offer": format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+                 m=audio {media_port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+            ),
+        })
+        .to_string()
+    }
+
+    fn push(engine: &AriaMobileEngine, token: &str) {
+        engine
+            .handle_push_notification(PushCallPayload {
+                call_token: token.into(),
+                caller_uri: "sip:2000@pbx.example.com".into(),
+                caller_name: None,
+                gateway_url: String::new(),
+            })
+            .unwrap();
+    }
+
+    /// A gateway offering `tok-m` with media at `media_port`, answering its
+    /// accept with `accept` after `delay`.
+    fn offering_gateway(media_port: u16, accept: u16, delay: Duration) -> MockGateway {
+        MockGateway::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/calls/tok-m") => (200, incoming_offer_json("tok-m", media_port)),
+            ("POST", "/v1/calls/tok-m/accept") => {
+                std::thread::sleep(delay);
+                (accept, "{}".into())
+            }
+            (_, path) if path.ends_with("/status") => (200, r#"{"status":"active"}"#.into()),
+            _ => (200, "{}".into()),
+        })
+    }
+
+    fn answer_sdp_sent(gw: &MockGateway) -> String {
+        let accept = gw
+            .requests()
+            .into_iter()
+            .find(|r| r.path.ends_with("/accept"))
+            .expect("an accept");
+        let v: serde_json::Value = serde_json::from_str(&accept.body).unwrap();
+        v["sdp_answer"].as_str().unwrap().to_string()
+    }
+
+    /// Answering does not wait on a slow STUN (the interface address goes
+    /// in the answer) and does not fetch the offer the push fetched again.
+    #[test]
+    fn answering_reuses_the_pushed_offer_and_does_not_wait_for_stun() {
+        let gw = offering_gateway(4000, 200, Duration::ZERO);
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(Some("203.0.113.1"), Duration::from_secs(10));
+        push(&engine, "tok-m");
+        let started = Instant::now();
+        let info = engine
+            .accept_incoming_call("tok-m".into(), vec![AudioCodec::Pcmu])
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            count(&gw, "/v1/calls/tok-m"),
+            1,
+            "the offer was fetched once"
+        );
+        let answer = answer_sdp_sent(&gw);
+        assert!(answer.contains("c=IN IP4 127.0.0.1"), "{answer}");
+        engine.hangup(info.call_id).unwrap();
+    }
+
+    /// A public address STUN found while the call rang is in the answer.
+    #[test]
+    fn a_public_address_found_while_ringing_is_answered_with() {
+        let gw = offering_gateway(4000, 200, Duration::ZERO);
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(Some("203.0.113.1"), Duration::ZERO);
+        push(&engine, "tok-m");
+        assert!(eventually(|| engine.fresh_stun_hint().is_some()));
+        let info = engine
+            .accept_incoming_call("tok-m".into(), vec![AudioCodec::Pcmu])
+            .unwrap();
+        let answer = answer_sdp_sent(&gw);
+        assert!(answer.contains("c=IN IP4 203.0.113.1"), "{answer}");
+        engine.hangup(info.call_id).unwrap();
+    }
+
+    fn drain(socket: &std::net::UdpSocket, wait: Duration) -> usize {
+        socket.set_read_timeout(Some(wait)).unwrap();
+        let mut buf = [0_u8; 2048];
+        let mut n = 0;
+        while socket.recv_from(&mut buf).is_ok() {
+            n += 1;
+        }
+        n
+    }
+
+    /// RTP goes out while the gateway is still taking the accept.
+    #[test]
+    fn rtp_starts_before_the_accept_returns() {
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let gw = offering_gateway(
+            far.local_addr().unwrap().port(),
+            200,
+            Duration::from_millis(400),
+        );
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(None, Duration::ZERO);
+        engine.set_audio_bridge(Box::new(ArcBridge(Arc::default())));
+        push(&engine, "tok-m");
+        let info = engine
+            .accept_incoming_call("tok-m".into(), vec![AudioCodec::Pcmu])
+            .unwrap();
+        // Queued at the far end while the accept was in flight.
+        let early = drain(&far, Duration::from_millis(1));
+        assert!(early >= 5, "{early}");
+        engine.hangup(info.call_id).unwrap();
+    }
+
+    /// An accept the gateway refuses stops the media started early.
+    #[test]
+    fn a_refused_accept_stops_the_early_media() {
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let gw = offering_gateway(
+            far.local_addr().unwrap().port(),
+            403,
+            Duration::from_millis(200),
+        );
+        let (mut engine, _recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(None, Duration::ZERO);
+        engine.set_audio_bridge(Box::new(ArcBridge(Arc::default())));
+        push(&engine, "tok-m");
+        assert!(engine
+            .accept_incoming_call("tok-m".into(), vec![AudioCodec::Pcmu])
+            .is_err());
+        assert!(drain(&far, Duration::from_millis(1)) > 0, "it had started");
+        std::thread::sleep(Duration::from_millis(100));
+        drain(&far, Duration::from_millis(1));
+        assert_eq!(drain(&far, Duration::from_millis(300)), 0, "and stopped");
+        assert!(engine.get_calls().is_empty());
+        engine.clear_pending_incoming("tok-m");
+    }
+
+    /// `pull_call` places a call to `*11` with `pull` in the request.
+    #[test]
+    fn pull_call_sends_the_call_to_pull() {
+        let gw = MockGateway::start(|req| match req.path.as_str() {
+            "/v1/calls" => answer("tok-p"),
+            p if p.ends_with("/status") => (200, r#"{"status":"active"}"#.into()),
+            _ => (200, "{}".into()),
+        });
+        let (mut engine, recorder) = engine(&gw.base_url);
+        engine.stun_probe = stun_answering(None, Duration::ZERO);
+        let id = new_outgoing_call_id();
+        let info = engine
+            .pull_call(
+                id.clone(),
+                "call-1234.a:b_c-d".into(),
+                registration().sip,
+                vec![AudioCodec::Pcmu],
+            )
+            .unwrap();
+        assert_eq!(info.state, CallState::Connected);
+        assert_eq!(info.remote_uri, "*11");
+        let req = gw
+            .requests()
+            .into_iter()
+            .find(|r| r.path == "/v1/calls")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["pull"], "call-1234.a:b_c-d");
+        assert_eq!(body["destination_uri"], "*11");
+        assert_eq!(
+            recorder
+                .states()
+                .iter()
+                .map(|s| s.state)
+                .collect::<Vec<_>>(),
+            [CallState::Ringing, CallState::Connected]
+        );
+        engine.hangup(id).unwrap();
+    }
+
+    #[test]
+    fn an_ordinary_call_sends_no_pull() {
+        let gw = MockGateway::start(|req| match req.path.as_str() {
+            "/v1/calls" => answer("tok-o"),
+            _ => (200, r#"{"status":"active"}"#.into()),
+        });
+        let (engine, _recorder) = engine(&gw.base_url);
+        let info = dial(&engine).unwrap();
+        let req = gw
+            .requests()
+            .into_iter()
+            .find(|r| r.path == "/v1/calls")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert!(body.get("pull").is_none(), "{body}");
+        engine.hangup(info.call_id).unwrap();
+    }
+
+    /// The PBX's pull refusals (docs/call-move.md) reach the app as errors
+    /// it can act on: 404 "No Call To Pull" falls back to the move API, 491
+    /// is retried. The same SIP statuses on an ordinary call stay
+    /// `CallFailed`.
+    #[test]
+    fn pull_refusals_are_told_apart_and_only_for_a_pull() {
+        let cases = [
+            (404, "NothingToPull"),
+            (481, "NothingToPull"),
+            (491, "PullBusy"),
+            (403, "CallFailed"),
+            (400, "CallFailed"),
+            (486, "CallFailed"),
+        ];
+        for (sip, expected) in cases {
+            let body = format!(r#"{{"error":"call_failed","sip_status":{sip}}}"#);
+            let gw = MockGateway::start(move |req| match req.path.as_str() {
+                "/v1/calls" => (502, body.clone()),
+                _ => (200, "{}".into()),
+            });
+            let (engine, recorder) = engine(&gw.base_url);
+            let id = new_outgoing_call_id();
+            let err = engine
+                .pull_call(id.clone(), "call-1".into(), registration().sip, vec![])
+                .unwrap_err();
+            let got = match err {
+                MobileError::NothingToPull => "NothingToPull",
+                MobileError::PullBusy => "PullBusy",
+                MobileError::CallFailed(_) => "CallFailed",
+                other => panic!("SIP {sip}: {other:?}"),
+            };
+            assert_eq!(got, expected, "SIP {sip}");
+            // The failed pull is closed like any failed call.
+            assert_eq!(
+                recorder.states().last().map(|s| s.state),
+                Some(CallState::Ended),
+                "SIP {sip}"
+            );
+            assert!(engine.get_calls().is_empty(), "SIP {sip}");
+
+            // An ordinary call refused with the same status is just failed.
+            let err = dial(&engine).unwrap_err();
+            assert!(
+                matches!(err, MobileError::CallFailed(_)),
+                "SIP {sip}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_pull_id_is_refused_before_anything_is_sent() {
+        let gw = MockGateway::start(|_| (200, "{}".into()));
+        let (engine, recorder) = engine(&gw.base_url);
+        for bad in ["", "has space", "slash/", "semi;colon", &"x".repeat(129)] {
+            let err = engine
+                .pull_call(
+                    new_outgoing_call_id(),
+                    bad.to_string(),
+                    registration().sip,
+                    vec![],
+                )
+                .unwrap_err();
+            assert!(matches!(err, MobileError::InvalidState), "{bad:?}");
+        }
+        assert!(valid_pull_id(&"x".repeat(128)));
+        assert!(gw.requests().is_empty());
+        assert!(recorder.states().is_empty());
+    }
+
+    /// The PBX moved the call to another device: the handoff chirp plays on
+    /// the speaker before `Ended` (`Moved`) is delivered.
+    #[test]
+    fn a_moved_call_chirps_then_ends_moved() {
+        let gw = MockGateway::start(|_| (200, r#"{"status":"ended","reason":"moved"}"#.into()));
+        let (engine, _recorder) = engine(&gw.base_url);
+        let speaker = Arc::new(Speaker::default());
+        engine.set_audio_bridge(Box::new(ArcBridge(Arc::clone(&speaker))));
+
+        /// Loud frames played by the time `Ended` arrived, and its reason.
+        type SeenAtEnd = Option<(u64, Option<EndReason>)>;
+        /// Notes how many loud frames had played when `Ended` arrived.
+        struct AtEnd {
+            speaker: Arc<Speaker>,
+            seen: Arc<Mutex<SeenAtEnd>>,
+        }
+        impl MobileEventHandler for AtEnd {
+            fn on_registration_changed(&self, _: String, _: String, _: Option<String>) {}
+            fn on_incoming_call(&self, _: CallOffer) {}
+            fn on_call_state_changed(&self, info: CallInfo) {
+                if info.state == CallState::Ended {
+                    *self.seen.lock().unwrap() =
+                        Some((self.speaker.loud.load(Ordering::SeqCst), info.end_reason));
+                }
+            }
+            fn on_media_stats(&self, _: String, _: MediaStats) {}
+            fn on_error(&self, _: String, _: String) {}
+            fn on_auth_required(&self) {}
+        }
+        let seen = Arc::default();
+        engine.set_event_handler(Box::new(AtEnd {
+            speaker: Arc::clone(&speaker),
+            seen: Arc::clone(&seen),
+        }));
+
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stop = insert_call(&engine, "c1", "tok-1");
+        attach_media(&engine, "c1", far.local_addr().unwrap());
+        {
+            let calls = engine.calls.lock().unwrap();
+            engine.start_media(calls["c1"].media.as_ref(), "c1");
+        }
+        engine.start_call_status_poll(
+            "c1".into(),
+            "tok-1".into(),
+            engine.gateway.primary_route(),
+            stop,
+        );
+        assert!(eventually(|| seen.lock().unwrap().is_some()));
+        let (loud, reason) = seen.lock().unwrap().unwrap();
+        assert_eq!(reason, Some(EndReason::Moved));
+        // 2 tones of 120 and 140 ms: about 13 loud 20 ms frames.
+        assert!((10..=16).contains(&loud), "{loud}");
+        assert!(engine.get_calls().is_empty());
+        // The media stopped after the chirp.
+        drain(&far, Duration::from_millis(100));
+        assert_eq!(drain(&far, Duration::from_millis(200)), 0);
     }
 }

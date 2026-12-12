@@ -147,6 +147,9 @@ pub enum EndReason {
     Cancelled,
     /// The PBX released this handset into a Hold for me wait; the far party is still on the line.
     HeldForYou,
+    /// The call moved to another device of the same user ("Move here" or a
+    /// pull there); it goes on without this handset.
+    Moved,
 }
 
 impl EndReason {
@@ -161,6 +164,7 @@ impl EndReason {
             Some("answered_elsewhere") => EndReason::AnsweredElsewhere,
             Some("no_ack" | "gateway_lost") => EndReason::Failed,
             Some("held_for_you") => EndReason::HeldForYou,
+            Some("moved") => EndReason::Moved,
             _ => fallback,
         }
     }
@@ -350,6 +354,14 @@ pub enum MobileError {
     /// this phone received with one it placed).
     #[error("Transfer unsupported: the PBX cannot join these two calls")]
     TransferUnsupported,
+    /// `pull_call`: no such call to pull on the node the INVITE reached
+    /// (SIP 404). The app falls back to the move API.
+    #[error("Nothing to pull: the PBX has no such call here")]
+    NothingToPull,
+    /// `pull_call`: a transfer or another move of the call is under way
+    /// (SIP 491).
+    #[error("Pull busy: the call is being transferred or moved")]
+    PullBusy,
 }
 
 impl From<reqwest::Error> for MobileError {

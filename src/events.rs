@@ -28,6 +28,10 @@ enum Event {
         error: Option<String>,
     },
     AuthRequired,
+    MediaRecovering {
+        call_id: String,
+        recovering: bool,
+    },
     Error {
         context: String,
         message: String,
@@ -112,6 +116,13 @@ impl Dispatcher {
         self.send(Event::AuthRequired);
     }
 
+    pub(crate) fn media_recovering(&self, call_id: String, recovering: bool) {
+        self.send(Event::MediaRecovering {
+            call_id,
+            recovering,
+        });
+    }
+
     pub(crate) fn error(&self, context: String, message: String) {
         self.send(Event::Error { context, message });
     }
@@ -154,6 +165,10 @@ fn deliver(slot: &HandlerSlot, event: Event) {
             error,
         } => handler.on_registration_changed(device_id, status, error),
         Event::AuthRequired => handler.on_auth_required(),
+        Event::MediaRecovering {
+            call_id,
+            recovering,
+        } => handler.on_media_recovering(call_id, recovering),
         Event::Error { context, message } => handler.on_error(context, message),
         #[cfg(test)]
         Event::Flush(_) => {}

@@ -119,6 +119,13 @@ pub struct MobileMediaSession {
     /// the TX loop sends, so the far end hears it and the recording holds
     /// it; see [`ConsentTone`].
     consent_tone: ConsentToneSlot,
+    /// Whether audio has stopped arriving, and the local cue that plays on
+    /// the speaker meanwhile; see [`Recovery`].
+    recovery: Recovery,
+    /// Orders this call's network-change passes; see [`RebindPasses`].
+    rebind_passes: RebindPasses,
+    /// The platform bridge, once started: the handoff chirp plays on it.
+    bridge: Mutex<Option<Arc<dyn PlatformAudioBridge>>>,
 }
 
 type ConsentToneSlot = Arc<Mutex<Option<ConsentTone>>>;
@@ -144,6 +151,8 @@ pub struct Rebinder {
     remote_addr: Arc<Mutex<SocketAddr>>,
     codec: AudioCodec,
     srtp: SrtpSlots,
+    recovery: Recovery,
+    passes: RebindPasses,
 }
 
 /// Shared handles on a session's SRTP state, for [`Rebinder`].
@@ -212,19 +221,20 @@ impl SrtpSlots {
 }
 
 impl Rebinder {
-    /// Bind a new RTP socket on whatever interface now routes, find its
-    /// public address by STUN on that socket (within `stun_budget`; the
-    /// interface address after that, or `advertise` when given), and swap
-    /// it in. The RTP threads send their next frame from it and listen on it
-    /// from then on. Returns the new port and the address to advertise.
+    /// Bind a new RTP socket on whatever interface now routes and swap it
+    /// in at once: the RTP threads send their next frame from it and listen
+    /// on it from then on. Returns the new port and the interface address
+    /// (towards the media peer) to advertise in the first re-offer.
+    ///
+    /// No STUN here: it used to run first, for up to 1.5 s, while the call
+    /// was silent both ways. The caller finds the public address in
+    /// parallel, on a socket of its own (a STUN answer on the RTP socket
+    /// would be read by the RX thread), and re-offers again only if it
+    /// differs from the interface address.
     ///
     /// # Errors
     /// [`MobileError::MediaError`] if no socket can be bound.
-    pub async fn rebind(
-        &self,
-        stun_budget: std::time::Duration,
-        advertise: Option<String>,
-    ) -> Result<(u16, String), MobileError> {
+    pub async fn rebind(&self) -> Result<(u16, String), MobileError> {
         let socket = UdpSocket::bind("0.0.0.0:0")
             .await
             .map_err(|_| MobileError::MediaError)?;
@@ -232,16 +242,8 @@ impl Rebinder {
             .local_addr()
             .map_err(|_| MobileError::MediaError)?
             .port();
-        let ip = match advertise {
-            Some(ip) => ip,
-            None => {
-                let peer = *self
-                    .remote_addr
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                advertised_ip(stun_on(&socket, "rebind"), stun_budget, Some(peer)).await
-            }
-        };
+        let peer = *locked(&self.remote_addr);
+        let ip = local_interface_ip_towards(Some(peer)).await;
         let old = std::mem::replace(
             &mut *self
                 .socket
@@ -250,11 +252,43 @@ impl Rebinder {
             Arc::new(socket),
         );
         self.local_port.store(port, Ordering::Relaxed);
+        *locked(&self.passes.route) = Some(local_interface_ip_towards(None).await);
         log::info!(
-            "RTP rebound from port {} to {port} (advertising {ip})",
+            "RTP rebound from port {} to {port} (advertising {ip} first)",
             old.local_addr().map(|a| a.port()).unwrap_or(0)
         );
         Ok((port, ip))
+    }
+
+    /// Whether a network change left this call's path as it was: the
+    /// default route's address is the one the media last bound on, and
+    /// authenticated audio arrived within [`PATH_ALIVE`]. Such a call is not
+    /// moved (no new socket, no re-offer, no cue): an app's repeated network
+    /// callbacks or a return to the foreground cost nothing.
+    pub async fn path_unchanged(&self) -> bool {
+        if !self.recovery.heard_within(PATH_ALIVE) {
+            return false;
+        }
+        let now = local_interface_ip_towards(None).await;
+        locked(&self.passes.route).as_deref() == Some(now.as_str())
+    }
+
+    /// Start a network-change pass of this call. A pass started later
+    /// supersedes it (see [`RebindPass::superseded`]).
+    pub fn begin_pass(&self) -> RebindPass {
+        self.passes.begin()
+    }
+
+    /// Wait until no other pass of this call is running. Passes run one at
+    /// a time, so two sockets are never swapped in out of order.
+    pub async fn turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.passes.turn).lock_owned().await
+    }
+
+    /// Audio is expected to stop until the new path carries it: report the
+    /// call as recovering and play the reconnecting beep (see [`Recovery`]).
+    pub fn begin_recovering(&self) {
+        self.recovery.begin_moving();
     }
 
     /// An SDP offer for the session's current socket: its codec only (the
@@ -379,6 +413,7 @@ impl MobileMediaSession {
             .port();
 
         let ssrc: u32 = ::rand::random();
+        let running = Arc::new(AtomicBool::new(true));
 
         Ok(Self {
             rtp_socket: Arc::new(std::sync::RwLock::new(Arc::new(socket))),
@@ -387,7 +422,7 @@ impl MobileMediaSession {
             codec: Mutex::new(codec),
             muted: Arc::new(AtomicBool::new(false)),
             on_hold: Arc::new(AtomicBool::new(false)),
-            running: Arc::new(AtomicBool::new(true)),
+            running: Arc::clone(&running),
             ssrc,
             tx_seq: Arc::new(AtomicU16::new(::rand::random())),
             tx_ts: Arc::new(AtomicU32::new(::rand::random())),
@@ -417,6 +452,12 @@ impl MobileMediaSession {
             conference: Arc::new(Mutex::new(None)),
             recorder: Arc::new(Mutex::new(None)),
             consent_tone: Arc::new(Mutex::new(None)),
+            recovery: Recovery::new(Arc::clone(&running)),
+            rebind_passes: RebindPasses {
+                route: Arc::new(Mutex::new(Some(local_interface_ip_towards(None).await))),
+                ..RebindPasses::default()
+            },
+            bridge: Mutex::new(None),
         })
     }
 
@@ -452,6 +493,8 @@ impl MobileMediaSession {
             remote_addr: Arc::clone(&self.remote_addr),
             codec: self.codec(),
             srtp: self.srtp_slots(),
+            recovery: self.recovery.clone(),
+            passes: self.rebind_passes.clone(),
         }
     }
 
@@ -524,6 +567,8 @@ impl MobileMediaSession {
             let conference_rx = self.conference.clone();
             let recorder_rx = self.recorder.clone();
             let dtmf_events_rx = self.dtmf_events.clone();
+            let mut silence = SilenceWatch::new(self.recovery.clone());
+            let recovery_rx = self.recovery.clone();
 
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -544,6 +589,9 @@ impl MobileMediaSession {
                     log::info!("RTP RX thread started");
 
                     while running.load(Ordering::Relaxed) {
+                        // Nothing heard for a while on a live call: recovering.
+                        silence.tick(on_hold.load(Ordering::Relaxed), std::time::Instant::now());
+
                         // The socket may have been replaced by a rebind; a
                         // receive on the old one ends within 100 ms.
                         let sock = current_socket(&socket);
@@ -623,6 +671,8 @@ impl MobileMediaSession {
                                 None => &buf[..len],
                             }
                         };
+                        // Authenticated audio from the peer: not recovering.
+                        silence.heard(std::time::Instant::now());
 
                         // Parse RTP header
                         let header = match rtp_engine::rtp::RtpHeader::parse(payload_bytes) {
@@ -702,7 +752,20 @@ impl MobileMediaSession {
                                 .clone();
                             match conference {
                                 Some((conference, leg)) => conference.push_rx(leg, &pcm),
-                                None => bridge_rx.on_playback_audio(pcm, sample_rate),
+                                None => {
+                                    // A local cue rides on the far end's
+                                    // frame (after the recording and the AI
+                                    // tap took it), so the speaker still gets
+                                    // one frame per frame: no interleaving,
+                                    // no added delay.
+                                    let mut pcm = pcm;
+                                    if let Some(cue) = recovery_rx.cue_frame(pcm.len(), sample_rate)
+                                    {
+                                        mix_into(&mut pcm, &cue);
+                                    }
+                                    recovery_rx.mark_played();
+                                    bridge_rx.on_playback_audio(pcm, sample_rate);
+                                }
                             }
                         }
                     }
@@ -711,6 +774,8 @@ impl MobileMediaSession {
                 });
             });
         }
+
+        *locked(&self.bridge) = Some(Arc::clone(&bridge));
 
         // ── TX thread: platform capture → encode → send RTP ──
         {
@@ -734,6 +799,7 @@ impl MobileMediaSession {
             let conference_tx = self.conference.clone();
             let recorder_tx = self.recorder.clone();
             let consent_tone_tx = self.consent_tone.clone();
+            let recovery_tx = self.recovery.clone();
 
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -860,6 +926,23 @@ impl MobileMediaSession {
                             recorder.write_frame(&pcm);
                         }
 
+                        // A local cue (the reconnecting beep, the connecting
+                        // tick) goes to the speaker only, never into what is
+                        // sent or recorded; not while held or conferenced,
+                        // when this call does not own the speaker. While the
+                        // far end's audio is playing, the RX loop mixes the
+                        // cue into it instead.
+                        if conference.is_none()
+                            && !on_hold.load(Ordering::Relaxed)
+                            && !recovery_tx.far_end_playing()
+                        {
+                            if let Some(cue) =
+                                recovery_tx.cue_frame(frame_samples as usize, sample_rate)
+                            {
+                                bridge.on_playback_audio(cue, sample_rate);
+                            }
+                        }
+
                         // Encode
                         let timestamp = tx_ts.load(Ordering::Relaxed);
                         tx_ts.store(timestamp.wrapping_add(frame_samples), Ordering::Relaxed);
@@ -984,6 +1067,58 @@ impl MobileMediaSession {
     /// active call may use it.
     pub fn set_hold(&self, on_hold: bool) {
         self.on_hold.store(on_hold, Ordering::Relaxed);
+        if on_hold {
+            // A held call does not own the speaker, and nothing counts as
+            // missing audio while held.
+            self.recovery.clear();
+        }
+    }
+
+    /// Tell `listener` when this call starts (`true`) and stops (`false`)
+    /// recovering its audio; see [`Recovery`].
+    pub fn set_recovery_listener(&self, listener: Option<RecoveryListener>) {
+        *locked(&self.recovery.listener) = listener;
+    }
+
+    /// Whether this call's audio is being recovered.
+    #[cfg(test)]
+    pub fn is_recovering(&self) -> bool {
+        self.recovery.is_recovering()
+    }
+
+    /// Play the handoff chirp once when the first authenticated packet
+    /// arrives (a call moved to this device), with no cue before it.
+    pub fn arm_landing_cue(&self) {
+        self.recovery.arm_landing();
+    }
+
+    /// Play the connecting tick on the local speaker until the first
+    /// authenticated packet arrives (a pulled call).
+    pub fn start_connecting_cue(&self) {
+        self.recovery.connecting();
+    }
+
+    /// Play the handoff chirp on the local speaker, in real time (about
+    /// 300 ms; this blocks), with the call put on hold first so neither the
+    /// far end nor the microphone is heard over it. Does nothing if media
+    /// never started. The caller stops the session afterwards.
+    pub fn play_handoff_chirp(&self) {
+        let Some(bridge) = locked(&self.bridge).clone() else {
+            return;
+        };
+        self.set_hold(true);
+        let rate = self.sample_rate();
+        let frame = (rate / 50) as usize;
+        for chunk in handoff_chirp(rate).chunks(frame.max(1)) {
+            bridge.on_playback_audio(chunk.to_vec(), rate);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Where media is sent now.
+    #[cfg(test)]
+    pub(crate) fn remote(&self) -> SocketAddr {
+        *locked(&self.remote_addr)
     }
 
     /// Queue an RFC 4733 digit. One thread per session sends the queue, a
@@ -1462,10 +1597,7 @@ impl ConsentTone {
         for sample in frame.iter_mut() {
             let at = period.map_or(self.position, |p| self.position % p);
             if at < burst {
-                let fade_in = (at as f64 / fade as f64).min(1.0);
-                let fade_out = ((burst - at) as f64 / fade as f64).min(1.0);
-                let angle = 2.0 * std::f64::consts::PI * CONSENT_TONE_HZ * at as f64 / rate as f64;
-                let tone = (angle.sin() * CONSENT_TONE_PEAK * fade_in.min(fade_out)) as i32;
+                let tone = tone_sample(at, burst, fade, CONSENT_TONE_HZ, CONSENT_TONE_PEAK, rate);
                 *sample = (i32::from(*sample) + tone)
                     .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
                     as i16;
@@ -1473,6 +1605,448 @@ impl ConsentTone {
             self.position += 1;
         }
         period.is_none() && self.position >= burst
+    }
+}
+
+/// Sample `at` of a sine burst `burst` samples long at `hz`, `peak` high,
+/// faded in and out over `fade` samples so it does not click.
+fn tone_sample(at: u64, burst: u64, fade: u64, hz: f64, peak: f64, rate: u64) -> i32 {
+    let fade_in = (at as f64 / fade as f64).min(1.0);
+    let fade_out = (burst.saturating_sub(at) as f64 / fade as f64).min(1.0);
+    let angle = 2.0 * std::f64::consts::PI * hz * at as f64 / rate as f64;
+    (angle.sin() * peak * fade_in.min(fade_out)) as i32
+}
+
+/// A soft repeating cue that the core plays on the local speaker only: it
+/// is never mixed into what is sent or recorded. Made with the same tone
+/// generator as [`ConsentTone`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalCue {
+    hz: f64,
+    burst_ms: u64,
+    period_ms: u64,
+    peak: f64,
+    /// Samples since the cue started.
+    position: u64,
+}
+
+/// The reconnecting beep: 440 Hz, 120 ms, once a second, about -24 dBFS.
+pub const RECONNECTING_CUE_HZ: f64 = 440.0;
+pub const RECONNECTING_CUE_MS: u64 = 120;
+pub const RECONNECTING_CUE_PERIOD_MS: u64 = 1000;
+/// The connecting tick of a pulled call: 660 Hz, 40 ms, every 600 ms.
+pub const CONNECTING_CUE_HZ: f64 = 660.0;
+pub const CONNECTING_CUE_MS: u64 = 40;
+pub const CONNECTING_CUE_PERIOD_MS: u64 = 600;
+/// -24 dBFS of full scale: soft, under speech.
+const LOCAL_CUE_PEAK: f64 = 2068.0;
+const LOCAL_CUE_FADE_MS: u64 = 10;
+
+impl LocalCue {
+    /// The beep played while a call's audio is being recovered.
+    pub fn reconnecting() -> Self {
+        Self {
+            hz: RECONNECTING_CUE_HZ,
+            burst_ms: RECONNECTING_CUE_MS,
+            period_ms: RECONNECTING_CUE_PERIOD_MS,
+            peak: LOCAL_CUE_PEAK,
+            position: 0,
+        }
+    }
+
+    /// The tick played while a pulled call waits for its first audio.
+    pub fn connecting() -> Self {
+        Self {
+            hz: CONNECTING_CUE_HZ,
+            burst_ms: CONNECTING_CUE_MS,
+            period_ms: CONNECTING_CUE_PERIOD_MS,
+            peak: LOCAL_CUE_PEAK,
+            position: 0,
+        }
+    }
+
+    /// The next `samples` of the cue at `sample_rate`: silence between
+    /// bursts.
+    pub fn frame(&mut self, samples: usize, sample_rate: u32) -> Vec<i16> {
+        let rate = u64::from(sample_rate.max(1));
+        let burst = rate * self.burst_ms / 1000;
+        let period = (rate * self.period_ms / 1000).max(1);
+        let fade = (rate * LOCAL_CUE_FADE_MS / 1000).max(1);
+        let mut out = vec![0i16; samples];
+        for sample in &mut out {
+            let at = self.position % period;
+            if at < burst {
+                *sample = tone_sample(at, burst, fade, self.hz, self.peak, rate) as i16;
+            }
+            self.position += 1;
+        }
+        out
+    }
+}
+
+/// The handoff chirp: two short rising tones, 300 ms in all, played on the
+/// local speaker when the call has moved to another device.
+pub const HANDOFF_CHIRP_MS: u64 = 300;
+/// (start ms, length ms, Hz) of each tone of the chirp.
+const HANDOFF_CHIRP_TONES: [(u64, u64, f64); 2] = [(0, 120, 660.0), (160, 140, 990.0)];
+/// -20 dBFS of full scale.
+const HANDOFF_CHIRP_PEAK: f64 = 3277.0;
+
+/// The handoff chirp at `sample_rate`, mono.
+pub fn handoff_chirp(sample_rate: u32) -> Vec<i16> {
+    let rate = u64::from(sample_rate.max(1));
+    let fade = (rate * LOCAL_CUE_FADE_MS / 1000).max(1);
+    let mut out = vec![0i16; (rate * HANDOFF_CHIRP_MS / 1000) as usize];
+    for (start_ms, len_ms, hz) in HANDOFF_CHIRP_TONES {
+        let start = (rate * start_ms / 1000) as usize;
+        let burst = rate * len_ms / 1000;
+        for at in 0..burst {
+            if let Some(sample) = out.get_mut(start + at as usize) {
+                *sample = tone_sample(at, burst, fade, hz, HANDOFF_CHIRP_PEAK, rate) as i16;
+            }
+        }
+    }
+    out
+}
+
+/// A cue in the [`Recovery`] slot: a repeating one, or the handoff chirp
+/// played once (generated at the first frame's rate).
+#[derive(Debug, Clone, PartialEq)]
+enum SlotCue {
+    Repeating(LocalCue),
+    Landed {
+        pcm: Option<(u32, Vec<i16>)>,
+        at: usize,
+    },
+}
+
+impl SlotCue {
+    fn landed() -> Self {
+        Self::Landed { pcm: None, at: 0 }
+    }
+
+    /// The next `samples`, or `None` once a one-shot cue has played.
+    fn frame(&mut self, samples: usize, sample_rate: u32) -> Option<Vec<i16>> {
+        match self {
+            Self::Repeating(cue) => Some(cue.frame(samples, sample_rate)),
+            Self::Landed { pcm, at } => {
+                if pcm.as_ref().is_none_or(|(rate, _)| *rate != sample_rate) {
+                    // A codec rate change mid-chirp restarts it at the new rate.
+                    *pcm = Some((sample_rate, handoff_chirp(sample_rate)));
+                    *at = 0;
+                }
+                let (_, chirp) = pcm.as_ref()?;
+                if *at >= chirp.len() {
+                    return None;
+                }
+                let end = (*at + samples).min(chirp.len());
+                let mut out = chirp[*at..end].to_vec();
+                out.resize(samples, 0);
+                *at = end;
+                Some(out)
+            }
+        }
+    }
+}
+
+/// How recently audio must have arrived for a network change to leave a
+/// call's media where it is ([`Rebinder::path_unchanged`]).
+pub(crate) const PATH_ALIVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// How recently a far-end frame must have played for the RX loop, not the
+/// TX loop, to carry the local cue: two frames.
+const FAR_END_PLAYING_MS: u64 = 40;
+
+/// Milliseconds on a monotonic clock that starts at its first use.
+fn cue_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Add `cue` to `pcm`, clamped to the 16-bit range.
+fn mix_into(pcm: &mut [i16], cue: &[i16]) {
+    for (s, c) in pcm.iter_mut().zip(cue) {
+        *s = s.saturating_add(*c);
+    }
+}
+
+/// Told when a call starts or stops recovering (`true`, then `false`).
+pub type RecoveryListener = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// A call whose audio has stopped arriving, being recovered: after a
+/// network change ([`Rebinder::begin_recovering`]) or when the RX loop has
+/// heard nothing for [`SILENCE_BEFORE_RECOVERING`] on a live, unheld call.
+/// While it lasts the reconnecting beep plays on the local speaker, and the
+/// listener hears `true`; the first authenticated packet ends it (`false`).
+///
+/// The same slot carries the connecting tick of a pulled call, which ends
+/// the same way but is not reported.
+///
+/// When the audio that ends a pulled call's tick or a network change's
+/// recovery arrives, the handoff chirp plays once in the same slot: the
+/// handover has landed. A recovery that only silence started (no move)
+/// ends without it.
+#[derive(Clone)]
+pub(crate) struct Recovery {
+    recovering: Arc<AtomicBool>,
+    /// A cue is playing (or recovering): the per-packet check is one load.
+    active: Arc<AtomicBool>,
+    /// The first audio should play the landed chirp (a pull or a move).
+    landing: Arc<AtomicBool>,
+    /// When the RX loop last played a far-end frame, in ms of
+    /// [`cue_clock_ms`]; 0 for never.
+    far_end_played: Arc<std::sync::atomic::AtomicU64>,
+    /// When authenticated audio last arrived, in ms of [`cue_clock_ms`];
+    /// 0 for never.
+    heard_at: Arc<std::sync::atomic::AtomicU64>,
+    cue: Arc<Mutex<Option<SlotCue>>>,
+    listener: Arc<Mutex<Option<RecoveryListener>>>,
+    /// The session's: nothing is reported once it has stopped.
+    running: Arc<AtomicBool>,
+}
+
+/// How long a live, unheld call may hear nothing before it is recovering.
+///
+/// Longer than the gateway status poll (2 s) plus a round trip, so a call
+/// the far end or a move has ended is reported `Ended`, not reconnecting.
+pub(crate) const SILENCE_BEFORE_RECOVERING: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl Recovery {
+    fn new(running: Arc<AtomicBool>) -> Self {
+        Self {
+            recovering: Arc::default(),
+            active: Arc::default(),
+            landing: Arc::default(),
+            far_end_played: Arc::default(),
+            heard_at: Arc::default(),
+            cue: Arc::default(),
+            listener: Arc::default(),
+            running,
+        }
+    }
+
+    fn report(&self, recovering: bool) {
+        if !self.running.load(Ordering::Relaxed) {
+            return;
+        }
+        let listener = locked(&self.listener).clone();
+        if let Some(listener) = listener {
+            listener(recovering);
+        }
+    }
+
+    /// Start recovering, unless already: the beep, and `true` reported once.
+    pub(crate) fn begin(&self) {
+        if self.recovering.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        *locked(&self.cue) = Some(SlotCue::Repeating(LocalCue::reconnecting()));
+        self.active.store(true, Ordering::Release);
+        log::info!("Call audio is being recovered");
+        self.report(true);
+    }
+
+    /// Start recovering after the call's media moved (a network change):
+    /// as [`Self::begin`], and the first audio plays the landed chirp.
+    pub(crate) fn begin_moving(&self) {
+        self.landing.store(true, Ordering::Release);
+        self.begin();
+    }
+
+    /// Play nothing until the first packet, then the landed chirp.
+    fn arm_landing(&self) {
+        self.landing.store(true, Ordering::Release);
+        self.active.store(true, Ordering::Release);
+    }
+
+    /// Play the connecting tick until the first packet, then the landed
+    /// chirp.
+    fn connecting(&self) {
+        let mut cue = locked(&self.cue);
+        if cue.is_none() {
+            *cue = Some(SlotCue::Repeating(LocalCue::connecting()));
+        }
+        self.landing.store(true, Ordering::Release);
+        self.active.store(true, Ordering::Release);
+    }
+
+    /// The call went on hold: stop any cue, the landed chirp included, and
+    /// report `false` if it was recovering.
+    pub(crate) fn clear(&self) {
+        self.landing.store(false, Ordering::Release);
+        if !self.active.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        *locked(&self.cue) = None;
+        self.recovered();
+    }
+
+    /// An authenticated packet arrived: stop the tick or beep, report
+    /// `false` if it was recovering, and play the landed chirp if a pull or
+    /// a move is what it waited for. A chirp already playing is left to end.
+    pub(crate) fn heard(&self) {
+        self.heard_at
+            .store(cue_clock_ms().max(1), Ordering::Relaxed);
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut cue = locked(&self.cue);
+        if matches!(*cue, Some(SlotCue::Landed { .. })) {
+            return;
+        }
+        if self.landing.swap(false, Ordering::AcqRel) {
+            *cue = Some(SlotCue::landed());
+        } else {
+            *cue = None;
+            self.active.store(false, Ordering::Release);
+        }
+        drop(cue);
+        self.recovered();
+    }
+
+    fn recovered(&self) {
+        if self.recovering.swap(false, Ordering::AcqRel) {
+            log::info!("Call audio recovered");
+            self.report(false);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_recovering(&self) -> bool {
+        self.recovering.load(Ordering::Acquire)
+    }
+
+    /// Whether authenticated audio arrived within `window`.
+    fn heard_within(&self, window: std::time::Duration) -> bool {
+        let at = self.heard_at.load(Ordering::Relaxed);
+        at != 0 && cue_clock_ms().saturating_sub(at) <= window.as_millis() as u64
+    }
+
+    /// The RX loop played a far-end frame.
+    fn mark_played(&self) {
+        self.far_end_played
+            .store(cue_clock_ms().max(1), Ordering::Relaxed);
+    }
+
+    /// Whether far-end audio is playing (a frame within the last
+    /// [`FAR_END_PLAYING_MS`]): the RX loop then carries the cue.
+    fn far_end_playing(&self) -> bool {
+        let at = self.far_end_played.load(Ordering::Relaxed);
+        at != 0 && cue_clock_ms().saturating_sub(at) <= FAR_END_PLAYING_MS
+    }
+
+    /// The next frame of the cue, if one is playing.
+    fn cue_frame(&self, samples: usize, sample_rate: u32) -> Option<Vec<i16>> {
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = locked(&self.cue);
+        let frame = slot
+            .as_mut()
+            .and_then(|cue| cue.frame(samples, sample_rate));
+        if frame.is_none() && slot.take().is_some() {
+            // The landed chirp has played.
+            self.active.store(false, Ordering::Release);
+        }
+        frame
+    }
+}
+
+/// The RX loop's view of incoming audio, for [`Recovery`]: how long since
+/// the last authenticated packet. Nothing counts before the first one (a
+/// call that has not started is not recovering), nor while held, and a
+/// call resumed from hold starts counting afresh.
+struct SilenceWatch {
+    recovery: Recovery,
+    last: Option<std::time::Instant>,
+    held: bool,
+}
+
+impl SilenceWatch {
+    fn new(recovery: Recovery) -> Self {
+        Self {
+            recovery,
+            last: None,
+            held: false,
+        }
+    }
+
+    /// Once per RX loop turn.
+    fn tick(&mut self, held: bool, now: std::time::Instant) {
+        if held {
+            self.held = true;
+            return;
+        }
+        if std::mem::take(&mut self.held) {
+            if self.last.is_some() {
+                self.last = Some(now);
+            }
+            return;
+        }
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) > SILENCE_BEFORE_RECOVERING)
+        {
+            self.recovery.begin();
+        }
+    }
+
+    /// An authenticated packet arrived.
+    fn heard(&mut self, now: std::time::Instant) {
+        self.last = Some(now);
+        self.recovery.heard();
+    }
+}
+
+/// A call's network-change passes: each new one supersedes the ones before
+/// it, and they run one at a time.
+#[derive(Clone, Default)]
+pub struct RebindPasses {
+    latest: Arc<tokio::sync::watch::Sender<u64>>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// The device's address on its default route when the media last
+    /// (re)bound; `None` before the first look.
+    route: Arc<Mutex<Option<String>>>,
+}
+
+impl RebindPasses {
+    fn begin(&self) -> RebindPass {
+        self.latest.send_modify(|n| *n += 1);
+        let changed = self.latest.subscribe();
+        let id = *changed.borrow();
+        RebindPass { id, changed }
+    }
+}
+
+/// One network-change pass of a call; see [`RebindPasses`].
+pub struct RebindPass {
+    id: u64,
+    changed: tokio::sync::watch::Receiver<u64>,
+}
+
+impl RebindPass {
+    /// A later pass has started.
+    pub fn superseded(&self) -> bool {
+        *self.changed.borrow() != self.id
+    }
+
+    /// Run `work` unless, or until, a later pass starts: `None` then, with
+    /// `work` dropped (an HTTP request in it is abandoned).
+    pub async fn unless_superseded<F: std::future::Future>(
+        &mut self,
+        work: F,
+    ) -> Option<F::Output> {
+        if self.superseded() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = self.changed.changed() => None,
+            out = work => Some(out),
+        }
     }
 }
 
@@ -2001,10 +2575,18 @@ fn negotiate_codec(offer_sdp: &str, our_prefs: &[AudioCodec]) -> AudioCodec {
     AudioCodec::Pcmu
 }
 
-/// Create a media session as the answerer (incoming call).
+/// Create a media session as the answerer (incoming call), advertising
+/// `advertise` (a public address found beforehand), or else the interface
+/// address towards the caller's media.
+///
+/// It never waits for STUN: the PBX relay latches onto the first
+/// authenticated packet whatever the SDP says, so a call answered with the
+/// interface address has audio as soon as one with the public address, and
+/// the answer goes out at once instead of up to 4 s later.
 pub async fn create_answer_session(
     offer_sdp: &str,
     preferred_codecs: &[AudioCodec],
+    advertise: Option<String>,
 ) -> Result<(MobileMediaSession, String), MobileError> {
     let (remote_addr, _offer_codec) = parse_sdp_remote(offer_sdp).ok_or(MobileError::MediaError)?;
 
@@ -2013,13 +2595,10 @@ pub async fn create_answer_session(
     let session = MobileMediaSession::new(remote_addr, chosen).await?;
     session.set_dtmf_pt_from_sdp(offer_sdp);
 
-    // Use the actual RTP socket for STUN so NAT mapping matches
-    let local_ip = advertised_ip(
-        stun_on(&session.rtp_socket(), "answer"),
-        STUN_BUDGET,
-        Some(remote_addr),
-    )
-    .await;
+    let local_ip = match advertise {
+        Some(ip) => ip,
+        None => local_interface_ip_towards(Some(remote_addr)).await,
+    };
     let key = answer_srtp(&session, offer_sdp);
     let answer_sdp = build_sdp_answer(
         session.local_port(),
@@ -2072,6 +2651,15 @@ fn answer_srtp(session: &MobileMediaSession, offer_sdp: &str) -> Option<(String,
 pub async fn create_offer_session(
     preferred_codecs: &[AudioCodec],
 ) -> Result<(MobileMediaSession, String), MobileError> {
+    create_offer_session_at(preferred_codecs, None).await
+}
+
+/// [`create_offer_session`], advertising `advertise` when given instead of
+/// asking STUN on the RTP socket (up to [`STUN_BUDGET`]) first.
+pub async fn create_offer_session_at(
+    preferred_codecs: &[AudioCodec],
+    advertise: Option<String>,
+) -> Result<(MobileMediaSession, String), MobileError> {
     let placeholder: SocketAddr = "0.0.0.0:0".parse().unwrap();
     let codec = preferred_codecs
         .first()
@@ -2082,7 +2670,10 @@ pub async fn create_offer_session(
 
     // Discover public IP using the ACTUAL RTP socket so the NAT mapping matches.
     // If we use a different socket, the NAT mapping won't match and RTP won't flow.
-    let local_ip = advertised_ip(stun_on(&session.rtp_socket(), "offer"), STUN_BUDGET, None).await;
+    let local_ip = match advertise {
+        Some(ip) => ip,
+        None => advertised_ip(stun_on(&session.rtp_socket(), "offer"), STUN_BUDGET, None).await,
+    };
 
     let codecs = if preferred_codecs.is_empty() {
         vec![AudioCodec::Pcmu, AudioCodec::Pcma, AudioCodec::Opus]
@@ -2141,6 +2732,17 @@ async fn stun_on(socket: &UdpSocket, label: &'static str) -> Option<String> {
             .ok()
             .map(|result| result.public_ip.to_string()),
     }
+}
+
+/// This device's public IP by STUN, from a socket of its own (not the RTP
+/// socket, whose RX thread would read the answer). Only the IP is used: a
+/// NAT maps a device's sockets to one public IP. `None` if no server
+/// answers.
+pub async fn stun_public_ip() -> Option<String> {
+    rtp_engine::stun_discover(0)
+        .await
+        .ok()
+        .map(|result| result.public_ip.to_string())
 }
 
 /// The address to advertise in SDP: what `discovery` finds within `budget`,
@@ -4151,5 +4753,436 @@ mod dtmf_tests {
         let first = s.dtmf_packets("1").expect("1");
         let second = s.dtmf_packets("2").expect("2");
         assert_eq!(seq(&first[4]) + 1, seq(&second[0]));
+    }
+}
+
+/// Handover cues and the network-change rebind: the reconnecting beep, the
+/// connecting tick and the handoff chirp; `Recovery` and the RX loop's
+/// silence watch; rebind passes.
+#[cfg(test)]
+mod handover_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// (start, end) sample ranges where `pcm` is not silent.
+    fn bursts(pcm: &[i16]) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (i, s) in pcm.iter().enumerate() {
+            if *s != 0 {
+                match out.last_mut() {
+                    // A sine crosses zero; gaps of a few samples are one burst.
+                    Some((_, end)) if i <= *end + 8 => *end = i + 1,
+                    _ => out.push((i, i + 1)),
+                }
+            }
+        }
+        out
+    }
+
+    fn peak(pcm: &[i16]) -> i32 {
+        pcm.iter().map(|s| i32::from(*s).abs()).max().unwrap_or(0)
+    }
+
+    /// Frequency from zero crossings.
+    fn hz(pcm: &[i16], rate: u32) -> f64 {
+        let crossings = pcm.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+        crossings as f64 / 2.0 / (pcm.len() as f64 / f64::from(rate))
+    }
+
+    fn near(got: f64, want: f64, tolerance: f64) -> bool {
+        (got - want).abs() <= tolerance
+    }
+
+    #[test]
+    fn the_reconnecting_beep_is_soft_440_hz_120_ms_once_a_second() {
+        let mut cue = LocalCue::reconnecting();
+        // Two seconds, in 20 ms frames, at 8 kHz.
+        let pcm: Vec<i16> = (0..100).flat_map(|_| cue.frame(160, 8000)).collect();
+        let b = bursts(&pcm);
+        assert_eq!(b.len(), 2, "{b:?}");
+        for (start, end) in &b {
+            assert!(near((end - start) as f64, 960.0, 16.0), "{b:?}");
+        }
+        assert!(near(b[1].0 as f64 - b[0].0 as f64, 8000.0, 16.0), "{b:?}");
+        let p = peak(&pcm);
+        // About -24 dBFS: 2068 of 32767.
+        assert!((1900..=2068).contains(&p), "{p}");
+        assert!(near(hz(&pcm[b[0].0..b[0].1], 8000), 440.0, 25.0));
+    }
+
+    #[test]
+    fn the_cue_follows_the_codec_rate() {
+        let mut cue = LocalCue::reconnecting();
+        let pcm: Vec<i16> = (0..50).flat_map(|_| cue.frame(960, 48000)).collect();
+        let b = bursts(&pcm);
+        assert_eq!(b.len(), 1);
+        assert!(near((b[0].1 - b[0].0) as f64, 5760.0, 60.0), "{b:?}");
+        assert!(near(hz(&pcm[b[0].0..b[0].1], 48000), 440.0, 15.0));
+    }
+
+    #[test]
+    fn the_connecting_tick_is_short_and_frequent() {
+        let mut cue = LocalCue::connecting();
+        let pcm: Vec<i16> = (0..60).flat_map(|_| cue.frame(160, 8000)).collect();
+        let b = bursts(&pcm);
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert!(near((b[0].1 - b[0].0) as f64, 320.0, 16.0), "{b:?}");
+        assert!(near(b[1].0 as f64 - b[0].0 as f64, 4800.0, 16.0), "{b:?}");
+        assert!(peak(&pcm) <= 2068);
+    }
+
+    #[test]
+    fn the_handoff_chirp_is_two_rising_tones_in_300_ms() {
+        let pcm = handoff_chirp(8000);
+        assert_eq!(pcm.len(), 2400);
+        let b = bursts(&pcm);
+        assert_eq!(b.len(), 2, "{b:?}");
+        let first = hz(&pcm[b[0].0..b[0].1], 8000);
+        let second = hz(&pcm[b[1].0..b[1].1], 8000);
+        assert!(near(first, 660.0, 30.0), "{first}");
+        assert!(near(second, 990.0, 40.0), "{second}");
+        assert!(b[1].0 > b[0].1, "a gap between the tones");
+        let p = peak(&pcm);
+        assert!((3000..=3277).contains(&p), "{p}");
+        // Faded in, so the first sample does not click.
+        assert_eq!(pcm[0], 0);
+        assert_eq!(handoff_chirp(48000).len(), 14400);
+    }
+
+    fn recovery() -> (Recovery, Arc<Mutex<Vec<bool>>>) {
+        let recovery = Recovery::new(Arc::new(AtomicBool::new(true)));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&heard);
+        *locked(&recovery.listener) = Some(Arc::new(move |on| sink.lock().unwrap().push(on)));
+        (recovery, heard)
+    }
+
+    #[test]
+    fn recovering_is_reported_once_each_way_and_beeps_meanwhile() {
+        let (r, heard) = recovery();
+        assert!(r.cue_frame(160, 8000).is_none());
+        r.begin();
+        r.begin();
+        assert!(r.is_recovering());
+        let frame = r.cue_frame(160, 8000).expect("beeping");
+        assert!(peak(&frame) > 1000);
+        r.clear();
+        r.clear();
+        assert!(!r.is_recovering());
+        assert!(r.cue_frame(160, 8000).is_none());
+        assert_eq!(*heard.lock().unwrap(), [true, false]);
+    }
+
+    #[test]
+    fn the_connecting_tick_is_not_reported_and_ends_at_the_first_packet() {
+        let (r, heard) = recovery();
+        r.connecting();
+        assert!(!r.is_recovering());
+        assert!(r.cue_frame(160, 8000).is_some());
+        r.clear();
+        assert!(r.cue_frame(160, 8000).is_none());
+        assert!(heard.lock().unwrap().is_empty());
+    }
+
+    /// Everything the slot plays from now on, 20 ms frames at 8 kHz, up to
+    /// two seconds.
+    fn drain(r: &Recovery) -> Vec<i16> {
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            match r.cue_frame(160, 8000) {
+                Some(frame) => out.extend(frame),
+                None => break,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_pulled_call_chirps_once_when_its_audio_arrives() {
+        let (r, heard) = recovery();
+        r.connecting();
+        assert!(r.cue_frame(160, 8000).is_some());
+        r.heard();
+        // More packets while the chirp plays do not cut it short.
+        r.heard();
+        let pcm = drain(&r);
+        assert_eq!(pcm.len(), 2400, "300 ms, then nothing");
+        assert_eq!(bursts(&pcm).len(), 2);
+        assert!(r.cue_frame(160, 8000).is_none());
+        r.heard();
+        assert!(r.cue_frame(160, 8000).is_none(), "only once");
+        assert!(heard.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_network_move_chirps_when_its_audio_returns_and_silence_alone_does_not() {
+        let (r, heard) = recovery();
+        r.begin_moving();
+        r.heard();
+        assert!(!r.is_recovering());
+        assert_eq!(drain(&r).len(), 2400);
+        assert_eq!(*heard.lock().unwrap(), [true, false]);
+
+        // Recovering from silence (no move): the beep stops, no chirp.
+        r.begin();
+        r.heard();
+        assert!(r.cue_frame(160, 8000).is_none());
+    }
+
+    #[test]
+    fn a_call_moved_here_is_silent_until_its_audio_then_chirps() {
+        let (r, heard) = recovery();
+        r.arm_landing();
+        assert!(r.cue_frame(160, 8000).is_none(), "nothing before the audio");
+        r.heard();
+        assert_eq!(drain(&r).len(), 2400);
+        assert!(heard.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hold_cuts_the_landed_chirp_and_the_landing() {
+        let (r, _) = recovery();
+        r.connecting();
+        r.heard();
+        assert!(r.cue_frame(160, 8000).is_some());
+        r.clear();
+        assert!(r.cue_frame(160, 8000).is_none());
+
+        r.connecting();
+        r.clear();
+        r.heard();
+        assert!(
+            r.cue_frame(160, 8000).is_none(),
+            "landing forgotten on hold"
+        );
+    }
+
+    #[test]
+    fn a_stopped_session_reports_nothing() {
+        let running = Arc::new(AtomicBool::new(false));
+        let r = Recovery::new(running);
+        let heard = Arc::new(Mutex::new(0));
+        let sink = Arc::clone(&heard);
+        *locked(&r.listener) = Some(Arc::new(move |_| *sink.lock().unwrap() += 1));
+        r.begin();
+        r.clear();
+        assert_eq!(*heard.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn silence_counts_only_after_audio_and_never_while_held() {
+        let (r, heard) = recovery();
+        let mut watch = SilenceWatch::new(r.clone());
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Nothing heard yet: a call that has not started is not recovering.
+        watch.tick(false, at(5000));
+        assert!(!r.is_recovering());
+
+        watch.heard(at(5000));
+        watch.tick(false, at(7900));
+        assert!(!r.is_recovering(), "under three seconds");
+        watch.tick(false, at(8100));
+        assert!(r.is_recovering(), "over three seconds");
+        watch.heard(at(8200));
+        assert!(!r.is_recovering());
+
+        // Held for a long time, then resumed: counting starts again.
+        watch.tick(true, at(9000));
+        watch.tick(true, at(20_000));
+        assert!(!r.is_recovering());
+        watch.tick(false, at(20_000));
+        watch.tick(false, at(22_900));
+        assert!(!r.is_recovering());
+        watch.tick(false, at(23_100));
+        assert!(r.is_recovering());
+        assert_eq!(*heard.lock().unwrap(), [true, false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_later_pass_supersedes_an_earlier_one() {
+        let passes = RebindPasses::default();
+        let mut first = passes.begin();
+        assert!(!first.superseded());
+        let pending = std::future::pending::<()>();
+        let waiting = tokio::spawn(async move {
+            let out = first.unless_superseded(pending).await;
+            (out, first.superseded())
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut second = passes.begin();
+        let (out, superseded) = waiting.await.unwrap();
+        assert!(out.is_none(), "the earlier pass gives up its work");
+        assert!(superseded);
+        assert_eq!(second.unless_superseded(async { 7 }).await, Some(7));
+    }
+
+    fn ulaw_silent(levels: &[i16]) -> bool {
+        levels.iter().all(|s| s.unsigned_abs() < 64)
+    }
+
+    /// Speaker frames and mic: the mic is silent, the speaker is recorded.
+    #[derive(Default)]
+    struct Ears {
+        played: Mutex<Vec<Vec<i16>>>,
+    }
+
+    impl PlatformAudioBridge for Ears {
+        fn on_playback_audio(&self, samples: Vec<i16>, _: u32) {
+            self.played.lock().unwrap().push(samples);
+        }
+        fn on_capture_audio(&self, _: u32, frame_size: u32) -> Vec<i16> {
+            vec![0; frame_size as usize]
+        }
+    }
+
+    impl Ears {
+        fn loud_frames(&self) -> usize {
+            self.played
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| peak(f) > 1000)
+                .count()
+        }
+    }
+
+    fn pcmu(seq: u16) -> Vec<u8> {
+        let mut pkt =
+            rtp_engine::rtp::RtpHeader::new(0, seq, u32::from(seq) * 160, 0x77).to_bytes();
+        pkt.extend(std::iter::repeat_n(0xFF_u8, 160));
+        pkt
+    }
+
+    /// The beep plays on the speaker while recovering, and is in neither
+    /// the RTP sent nor the recording; the first packet ends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_beep_is_local_only_and_the_first_packet_ends_it() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let session = MobileMediaSession::new(peer.local_addr().unwrap(), AudioCodec::Pcmu)
+            .await
+            .unwrap();
+        let path = recording_tests::temp_wav("cue");
+        let recorder = Arc::new(CallRecorder::create(&path, 8000).unwrap());
+        session.set_recorder(Some(Arc::clone(&recorder)));
+        let ears = Arc::new(Ears::default());
+        session.start_with_bridge(ears.clone());
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reported);
+        session.set_recovery_listener(Some(Arc::new(move |on| sink.lock().unwrap().push(on))));
+
+        session.rebinder().begin_recovering();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(session.is_recovering());
+        // Two beeps of 120 ms in 1.3 s: about 12 loud 20 ms frames.
+        let loud = ears.loud_frames();
+        assert!((8..=16).contains(&loud), "{loud}");
+
+        // What was sent meanwhile: silence, every frame.
+        let mut dec = rtp_engine::codec::create_decoder(rtp_engine::CodecType::Pcmu).unwrap();
+        let mut buf = [0_u8; 2048];
+        let mut sent = 0;
+        while let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(30), peer.recv_from(&mut buf)).await
+        {
+            let mut pcm = Vec::new();
+            dec.decode(&buf[12..len], &mut pcm);
+            assert!(ulaw_silent(&pcm), "the beep went out on the wire");
+            sent += 1;
+        }
+        assert!(sent > 40, "{sent}");
+
+        // Audio from the peer (a packet every 20 ms, as a call sends) ends
+        // it, and the landed chirp (300 ms) plays once: the media moved, and
+        // its audio is back. The chirp rides on the far end's frames, so
+        // the speaker gets one frame per packet, never extra ones.
+        let target = SocketAddr::from(([127, 0, 0, 1], session.local_port()));
+        let before = ears.loud_frames();
+        let sent_packets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sender = {
+            let counter = Arc::clone(&sent_packets);
+            tokio::spawn(async move {
+                // Far longer than the test runs; it is aborted.
+                for seq in 1..u16::MAX {
+                    peer.send_to(&pcmu(seq), target).await.unwrap();
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!session.is_recovering());
+        let frames_at = ears.played.lock().unwrap().len();
+        let packets_at = sent_packets.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let frames = ears.played.lock().unwrap().len() - frames_at;
+        let packets = sent_packets.load(Ordering::SeqCst) - packets_at;
+        assert!(
+            frames <= packets + 3,
+            "{frames} frames played for {packets} packets: the cue was interleaved"
+        );
+        let after = ears.loud_frames();
+        assert!(
+            after >= before + 8,
+            "the landed chirp played: {before} -> {after}"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        sender.abort();
+        session.stop();
+        assert_eq!(ears.loud_frames(), after, "no beep once audio is back");
+        assert_eq!(*reported.lock().unwrap(), [true, false]);
+
+        session.set_recorder(None);
+        recorder.finish().unwrap();
+        let (_, samples) = recording_tests::read_wav(&path);
+        assert!(!samples.is_empty());
+        assert!(ulaw_silent(&samples), "the beep is not in the recording");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The RX loop notices audio stopping on a live call, and its return.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audio_that_stops_for_three_seconds_is_recovering_until_it_returns() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let session = MobileMediaSession::new(peer.local_addr().unwrap(), AudioCodec::Pcmu)
+            .await
+            .unwrap();
+        let ears = Arc::new(Ears::default());
+        session.start_with_bridge(ears.clone());
+        let target = SocketAddr::from(([127, 0, 0, 1], session.local_port()));
+        for seq in 0..10 {
+            peer.send_to(&pcmu(seq), target).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!session.is_recovering());
+        tokio::time::sleep(Duration::from_millis(3400)).await;
+        assert!(session.is_recovering());
+        assert!(ears.loud_frames() > 0, "beeping");
+        peer.send_to(&pcmu(10), target).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!session.is_recovering());
+
+        // On hold, nothing arriving is not recovering.
+        session.set_hold(true);
+        tokio::time::sleep(Duration::from_millis(3400)).await;
+        assert!(!session.is_recovering());
+        session.stop();
+    }
+
+    /// The rebind swaps the socket at once and offers the interface
+    /// address: no STUN on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rebind_swaps_at_once_and_offers_the_interface_address() {
+        let remote = SocketAddr::from(([127, 0, 0, 1], 4000));
+        let session = MobileMediaSession::new(remote, AudioCodec::Pcmu)
+            .await
+            .unwrap();
+        let before = session.local_port();
+        let started = Instant::now();
+        let (port, ip) = session.rebinder().rebind().await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_ne!(port, before);
+        assert_eq!(session.local_port(), port);
+        assert_eq!(ip, "127.0.0.1");
     }
 }
