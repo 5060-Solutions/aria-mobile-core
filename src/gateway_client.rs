@@ -240,17 +240,6 @@ struct GatewayCallOffer {
     x_aria_returning: Option<String>,
 }
 
-/// An optional string field read leniently: anything but a string is `None`.
-fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::String(s) => Some(s),
-        _ => None,
-    })
-}
-
 /// Whether the offer carried an originate marker that is not well formed.
 /// `offer_from` drops such a marker, so the offer would look like an
 /// ordinary call; the caller of `get_call_offer` must refuse it instead.
@@ -1559,6 +1548,24 @@ mod tests {
         assert_eq!(ended.originate_refer.unwrap().id, ORIGINATE_ID);
         let none: CallStatusResponse = serde_json::from_str(r#"{"status":"active"}"#).unwrap();
         assert!(none.originate_refer.is_none());
+    }
+
+    #[test]
+    fn a_cancel_reason_that_is_not_a_string_still_reads_the_status() {
+        // Only a label: a gateway that sends it in another shape must not
+        // make every status unreadable (the ring would never be dismissed).
+        for v in ["200", "true", "{}", "[]", "{\"cause\":200}"] {
+            let status: CallStatusResponse = serde_json::from_str(&format!(
+                r#"{{"status":"ended","reason":"cancelled","cancel_reason":{v}}}"#
+            ))
+            .unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(status.cancel_reason, None, "{v}");
+            assert_eq!(
+                status.incoming_end(),
+                (EndReason::CallerCancelled, None),
+                "{v}"
+            );
+        }
     }
 
     fn offer_json(extra: &str) -> CallOffer {

@@ -389,9 +389,22 @@ pub struct CallStatusResponse {
     pub originate_refer: Option<OriginateRefer>,
     /// With `"reason": "cancelled"`: why the PBX canceled the ringing call
     /// (`answered_elsewhere`, `round_ended`). Absent from older gateways and
-    /// when the CANCEL gave no reason.
-    #[serde(default)]
+    /// when the CANCEL gave no reason. Only a label, so a value that is not a
+    /// string is dropped rather than making the whole status unreadable.
+    #[serde(default, deserialize_with = "lenient_string")]
     pub cancel_reason: Option<String>,
+}
+
+/// An optional string field read leniently: anything but a string is `None`.
+pub(crate) fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 impl CallStatusResponse {
