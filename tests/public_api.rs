@@ -51,6 +51,7 @@ fn public_types_are_reachable() {
         recording: false,
         codec: None,
         encrypted: false,
+        cancel_reason: None,
     };
     assert_eq!(info.state, CallState::Ringing);
 

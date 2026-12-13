@@ -1436,6 +1436,7 @@ impl AriaMobileEngine {
             encrypted: media
                 .as_ref()
                 .is_some_and(media::MobileMediaSession::srtp_active),
+            cancel_reason: None,
         };
 
         // From here an `active` status is this handset answering.
@@ -1777,6 +1778,7 @@ impl AriaMobileEngine {
             recording: false,
             codec: None,
             encrypted: false,
+            cancel_reason: None,
         };
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
@@ -2194,6 +2196,7 @@ impl AriaMobileEngine {
                         recording: false,
                         codec: None,
                         encrypted: false,
+                        cancel_reason: None,
                     },
                     EndReason::Cancelled,
                 );
@@ -2943,6 +2946,7 @@ impl AriaMobileEngine {
                                 transfer: None,
                                 transfer_code: None,
                                 originate_refer: None,
+                                cancel_reason: None,
                             })
                         } else {
                             Err(MobileError::NetworkError)
@@ -3096,6 +3100,7 @@ impl AriaMobileEngine {
                         recording: false,
                         codec: None,
                         encrypted: false,
+                        cancel_reason: None,
                     },
                     events: Arc::clone(&events),
                     accepting: false,
@@ -3150,11 +3155,14 @@ impl AriaMobileEngine {
                         token,
                         status.reason,
                     );
-                    let reason = EndReason::from_gateway(
-                        status.reason.as_deref(),
-                        EndReason::CallerCancelled,
-                    );
-                    entry.events.emit_ended(&handler, &entry.info, reason);
+                    // A call answered elsewhere, or a round of a call
+                    // coming back, is told apart from a caller giving up.
+                    let (reason, cancel_reason) = status.incoming_end();
+                    let info = CallInfo {
+                        cancel_reason,
+                        ..entry.info.clone()
+                    };
+                    entry.events.emit_ended(&handler, &info, reason);
                 }
                 return PollAction::Stop;
             }
@@ -3996,6 +4004,7 @@ mod tests {
                     recording: false,
                     codec: None,
                     encrypted: false,
+                    cancel_reason: None,
                 },
                 seq: engine.next_seq.fetch_add(1, Ordering::Relaxed),
                 media: None,
@@ -4859,6 +4868,70 @@ mod tests {
         assert!(engine.pending_incoming.lock().unwrap().is_empty());
     }
 
+    /// The `Ended` an unanswered incoming call gets for this `/status` body.
+    fn incoming_end_for(body: &'static str) -> CallInfo {
+        let gw = MockGateway::start(move |_| (200, body.into()));
+        let (engine, recorder) = engine(&gw.base_url);
+        engine.start_pending_incoming_poll(&offer("tok-c"), engine.gateway.primary_route());
+        let states = recorder.wait_for(1);
+        assert_eq!(states.len(), 1);
+        states[0].clone()
+    }
+
+    #[test]
+    fn a_call_canceled_because_it_was_answered_elsewhere_is_not_a_caller_cancel() {
+        let info = incoming_end_for(
+            r#"{"status":"ended","reason":"cancelled","cancel_reason":"answered_elsewhere"}"#,
+        );
+        assert_eq!(info.end_reason, Some(EndReason::AnsweredElsewhere));
+        assert_eq!(info.cancel_reason, Some(CancelReason::AnsweredElsewhere));
+    }
+
+    #[test]
+    fn a_returning_round_that_ended_says_so() {
+        let info = incoming_end_for(
+            r#"{"status":"ended","reason":"cancelled","cancel_reason":"round_ended"}"#,
+        );
+        assert_eq!(info.end_reason, Some(EndReason::CallerCancelled));
+        assert_eq!(info.cancel_reason, Some(CancelReason::RoundEnded));
+    }
+
+    #[test]
+    fn a_cancel_with_no_or_an_unknown_reason_is_the_caller_giving_up() {
+        for body in [
+            r#"{"status":"ended","reason":"cancelled"}"#,
+            r#"{"status":"ended","reason":"cancelled","cancel_reason":null}"#,
+            r#"{"status":"ended","reason":"cancelled","cancel_reason":"something_new"}"#,
+        ] {
+            let info = incoming_end_for(body);
+            assert_eq!(info.end_reason, Some(EndReason::CallerCancelled), "{body}");
+            assert_eq!(info.cancel_reason, None, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_cancel_reason_counts_only_on_a_cancel() {
+        let status: CallStatusResponse = serde_json::from_str(
+            r#"{"status":"ended","reason":"bye_from_remote","cancel_reason":"answered_elsewhere"}"#,
+        )
+        .unwrap();
+        assert_eq!(status.incoming_end(), (EndReason::RemoteHangup, None));
+    }
+
+    #[test]
+    fn cancel_reasons_are_read_without_regard_to_case_or_space() {
+        assert_eq!(
+            CancelReason::from_gateway(Some(" Answered_Elsewhere ")),
+            Some(CancelReason::AnsweredElsewhere)
+        );
+        assert_eq!(
+            CancelReason::from_gateway(Some("ROUND_ENDED")),
+            Some(CancelReason::RoundEnded)
+        );
+        assert_eq!(CancelReason::from_gateway(Some("")), None);
+        assert_eq!(CancelReason::from_gateway(None), None);
+    }
+
     #[test]
     fn answered_or_rejected_call_is_not_reported_as_cancelled() {
         let gw = MockGateway::start(|_| (200, r#"{"status":"ended"}"#.into()));
@@ -5677,6 +5750,7 @@ mod tests {
             recording: false,
             codec: None,
             encrypted: false,
+            cancel_reason: None,
         };
         assert!(events.emit(&engine.events, info(CallState::Ringing)));
         assert!(events.emit(&engine.events, info(CallState::Ended)));
