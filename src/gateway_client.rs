@@ -1551,6 +1551,32 @@ mod tests {
     }
 
     #[test]
+    fn status_fields_of_the_wrong_type_are_read_as_absent() {
+        let status: CallStatusResponse = serde_json::from_str(
+            r#"{"status":"ended","reason":7,"transfer":{"x":1},"transfer_code":"486"}"#,
+        )
+        .unwrap();
+        assert_eq!(status.status, "ended");
+        assert_eq!(status.reason, None);
+        assert_eq!(status.transfer, None);
+        assert_eq!(status.transfer_code, None);
+        // An unanswered call whose reason could not be read is a caller cancel.
+        assert_eq!(status.incoming_end(), (EndReason::CallerCancelled, None));
+        // Out of range for a SIP status: absent, not a failure.
+        let big: CallStatusResponse =
+            serde_json::from_str(r#"{"status":"active","transfer_code":70000}"#).unwrap();
+        assert_eq!(big.transfer_code, None);
+        // Well-formed values still come through.
+        let ok: CallStatusResponse = serde_json::from_str(
+            r#"{"status":"active","reason":"x","transfer":"failed","transfer_code":486}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.reason.as_deref(), Some("x"));
+        assert_eq!(ok.transfer.as_deref(), Some("failed"));
+        assert_eq!(ok.transfer_code, Some(486));
+    }
+
+    #[test]
     fn a_cancel_reason_that_is_not_a_string_still_reads_the_status() {
         // Only a label: a gateway that sends it in another shape must not
         // make every status unreadable (the ring would never be dismissed).
