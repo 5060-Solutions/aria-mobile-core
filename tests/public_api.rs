@@ -2,8 +2,8 @@
 //! the generated bindings.
 
 use aria_mobile_core::{
-    AriaMobileEngine, AudioCodec, CallDirection, CallInfo, CallState, GatewayConfig, MobileError,
-    SipCredentials,
+    AriaMobileEngine, AudioCodec, CallDirection, CallInfo, CallState, CancelReason, GatewayConfig,
+    MobileError, SipCredentials,
 };
 
 #[test]
@@ -51,7 +51,7 @@ fn public_types_are_reachable() {
         recording: false,
         codec: None,
         encrypted: false,
-        cancel_reason: None,
+        cancel_reason: Some(CancelReason::RoundEnded),
     };
     assert_eq!(info.state, CallState::Ringing);
 

@@ -216,6 +216,8 @@ enum CancelReason {
     /// Another device or person answered (`SIP;cause=200`). Not a missed
     /// call: show "Answered elsewhere" if a history row is kept, no missed
     /// notification. `end_reason` is `AnsweredElsewhere`.
+    /// Key "not missed" off `end_reason == AnsweredElsewhere`: a call seen
+    /// answered elsewhere without a CANCEL has no `cancel_reason`.
     "AnsweredElsewhere",
     /// One 30 s round of a call coming back (`returning`) timed out and the
     /// PBX rings it again (`SIP;cause=480`). File at most one missed call per

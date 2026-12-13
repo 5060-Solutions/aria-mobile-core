@@ -186,7 +186,7 @@ pub enum EndReason {
 
 impl EndReason {
     /// Map the gateway's `/status` `reason` for an ended call, or `fallback`
-    /// when it is absent or unrecognised.
+    /// when it is absent or unrecognized.
     pub fn from_gateway(reason: Option<&str>, fallback: EndReason) -> EndReason {
         match reason {
             Some("transferred") => EndReason::Transferred,
