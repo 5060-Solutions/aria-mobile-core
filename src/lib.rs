@@ -6258,6 +6258,34 @@ mod tests {
     /// the status-poll tasks, can call the blocking engine methods. They used
     /// to run inline inside the runtime, where `block_on` panics.
     #[test]
+    fn a_pushed_call_coming_back_reaches_the_app_with_returning() {
+        let gw = MockGateway::start(|req| {
+            match req.path.as_str() {
+            "/v1/devices" => (200, r#"{"device_id":"d1","status":"ok"}"#.into()),
+            "/v1/calls/tok-rt" => (
+                200,
+                r#"{"call_token":"tok-rt","caller_uri":"2000@pbx","caller_name":"Ann","sdp_offer":"","x_aria_returning":"move"}"#
+                    .into(),
+            ),
+            "/v1/calls/tok-rt/status" => (200, r#"{"status":"pending"}"#.into()),
+            _ => (404, "{}".into()),
+        }
+        });
+        let (engine, _) = engine(&gw.base_url);
+        engine.register_device(registration()).unwrap();
+        let offer = engine
+            .handle_push_notification(PushCallPayload {
+                call_token: "tok-rt".into(),
+                caller_uri: "2000@pbx".into(),
+                caller_name: None,
+                gateway_url: gw.base_url.clone(),
+            })
+            .unwrap();
+        assert_eq!(offer.returning, Some(CallReturning::Move));
+        assert_eq!(offer.caller_name.as_deref(), Some("Ann"));
+    }
+
+    #[test]
     fn engine_methods_work_from_every_callback() {
         #[derive(Default)]
         struct Reenter {

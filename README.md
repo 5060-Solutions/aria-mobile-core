@@ -253,6 +253,8 @@ After a network change the same chirp plays once when the call's audio comes bac
 
 `CallOffer.move_id` (X-Aria-Move), `hold_return_id` and `hold_return_name` (X-Aria-Hold-Return, X-Aria-Hold-Return-Name) are informational; the core never answers on them.
 
+**A call coming back.** When a move fails and the device the call was on has already let go, the PBX rings the call back to all the person's devices as an ordinary incoming call carrying `X-Aria-Returning: move`. Its offer has `CallOffer.returning` (`Move`, or `Other` for a value this core does not know); the caller is the far party. Show "Your call is coming back"; the core does nothing else with it (it is incoming, so no ringback). An emergency call is rung again every 30 seconds until answered, each round a new offer. The gateway puts the same value in the VoIP push as `returning`, which `PushCallPayload` does not carry: an app that reports the call before the offer arrives reads the push key itself. A value that is not a string is ignored rather than failing the offer.
+
 ### Place a call from the app (originate)
 
 Needs aria-push-gateway #32. Register with `DeviceRegistration.originate = true`

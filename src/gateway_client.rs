@@ -234,9 +234,21 @@ struct GatewayCallOffer {
     #[serde(default)]
     x_aria_originate: Option<OriginateMarker>,
     /// The INVITE's `X-Aria-Returning` header (`move`): the PBX is ringing
-    /// the user's own call back to them.
-    #[serde(default)]
+    /// the user's own call back to them. Only a label, so a value that is
+    /// not a string is dropped rather than failing the whole offer.
+    #[serde(default, deserialize_with = "lenient_string")]
     x_aria_returning: Option<String>,
+}
+
+/// An optional string field read leniently: anything but a string is `None`.
+fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 /// Whether the offer carried an originate marker that is not well formed.
@@ -1579,6 +1591,25 @@ mod tests {
             let offer = offer_json(&format!(r#","x_aria_returning":"{v}""#));
             assert_eq!(offer.returning, Some(CallReturning::Move), "{v}");
         }
+    }
+
+    #[test]
+    fn a_returning_value_that_is_not_a_string_is_ignored_not_fatal() {
+        for v in ["1", "true", "{}", "[]"] {
+            let offer = offer_json(&format!(r#","x_aria_returning":{v}"#));
+            assert_eq!(offer.returning, None, "{v}");
+            assert_eq!(offer.call_token, "t");
+        }
+    }
+
+    #[test]
+    fn returning_travels_beside_a_move_or_hold_return() {
+        let offer = offer_json(
+            r#","x_aria_returning":"move","x_aria_move":"m-1","x_aria_hold_return":"hw-1""#,
+        );
+        assert_eq!(offer.returning, Some(CallReturning::Move));
+        assert_eq!(offer.move_id.as_deref(), Some("m-1"));
+        assert_eq!(offer.hold_return_id.as_deref(), Some("hw-1"));
     }
 
     #[test]
