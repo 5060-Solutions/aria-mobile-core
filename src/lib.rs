@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 pub mod ai;
 
 use events::{CallEvents, Dispatcher};
-use gateway_client::Route;
+use gateway_client::{OfferError, Route};
 pub use media::PlatformAudioBridge;
 pub use provision::{
     provision_preview, provision_redeem, ProvisionError, ProvisionPreview, ProvisionedAccount,
@@ -111,6 +111,13 @@ pub trait MobileEventHandler: Send + Sync + 'static {
 
 /// Active calls keyed by call_id, shared with the status-poll threads.
 type CallMap = Arc<Mutex<HashMap<String, ActiveCallState>>>;
+
+/// The `CallFailed` message of `handle_push_notification` when the call's
+/// offer was already gone because the call ended (answered on another
+/// device, or the caller gave up) before this device fetched it. `Ended`
+/// for `incoming-<call_token>` has then been reported, with the reason: the
+/// app ends its ring from that event, never as a plain missed call.
+pub const ENDED_BEFORE_OFFER: &str = "the call ended before its offer was fetched";
 
 /// How many calls can be live at once: connected (held or not), outgoing and
 /// ringing, or incoming and being accepted. One call plus one waiting call.
@@ -1095,10 +1102,17 @@ impl AriaMobileEngine {
         let rt = runtime();
         rt.block_on(async {
             let token = self.auth.token()?;
-            let (offer, route, malformed) = self
+            let (offer, route, malformed) = match self
                 .gateway
-                .get_call_offer(&token, &payload.call_token)
-                .await?;
+                .fetch_call_offer(&token, &payload.call_token)
+                .await
+            {
+                Ok(fetched) => fetched,
+                Err(OfferError::NotFound) => {
+                    return Err(self.offer_gone(&token, &payload).await);
+                }
+                Err(OfferError::Other(e)) => return Err(e),
+            };
 
             // Kept for the accept, which then sends its answer without
             // fetching the offer again; and the public address is looked up
@@ -1116,6 +1130,50 @@ impl AriaMobileEngine {
 
             Ok(offer)
         })
+    }
+
+    /// A push whose offer no gateway instance has: the call may have ended
+    /// (answered on another device, or the caller gave up) before this
+    /// device fetched it. If an instance reports it ended, `Ended` for
+    /// `incoming-<call_token>` is emitted with the reason, as the incoming
+    /// watch would have, and the error is `CallFailed(ENDED_BEFORE_OFFER)`.
+    /// Otherwise the error is the 404's, as before.
+    async fn offer_gone(&self, token: &str, payload: &PushCallPayload) -> MobileError {
+        let call_token = &payload.call_token;
+        let Some(status) = self.gateway.find_ended_status(token, call_token).await else {
+            return OfferError::NotFound.into_mobile();
+        };
+        // A watch already running for this token (an earlier push fetched
+        // the offer) reports the end itself.
+        let watched = self
+            .pending_incoming
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(call_token);
+        if !watched {
+            let (reason, cancel_reason) = status.incoming_end();
+            log::info!(
+                "Incoming call {call_token} ended before its offer was fetched ({reason:?})"
+            );
+            let info = CallInfo {
+                call_id: format!("incoming-{call_token}"),
+                remote_uri: payload.caller_uri.clone(),
+                remote_name: payload.caller_name.clone(),
+                state: CallState::Ended,
+                direction: CallDirection::Inbound,
+                muted: false,
+                on_hold: false,
+                duration_secs: 0,
+                end_reason: None,
+                in_conference: false,
+                recording: false,
+                codec: None,
+                encrypted: false,
+                cancel_reason,
+            };
+            CallEvents::default().emit_ended(&self.events, &info, reason);
+        }
+        MobileError::CallFailed(ENDED_BEFORE_OFFER.into())
     }
 
     pub fn accept_incoming_call(
@@ -6331,6 +6389,79 @@ mod tests {
     /// Every callback type, including those raised inside `block_on` and on
     /// the status-poll tasks, can call the blocking engine methods. They used
     /// to run inline inside the runtime, where `block_on` panics.
+    /// The engine after `handle_push_notification` for `tok-gone`, whose offer
+    /// is gone (404) and whose `/status` answers `status_body`.
+    fn push_for_a_gone_offer(
+        status: u16,
+        status_body: &'static str,
+    ) -> (Result<CallOffer, MobileError>, Recorder) {
+        let gw = MockGateway::start(move |req| match req.path.as_str() {
+            "/v1/devices" => (200, r#"{"device_id":"d1","status":"ok"}"#.into()),
+            "/v1/calls/tok-gone/status" => (status, status_body.into()),
+            _ => (404, "{}".into()),
+        });
+        let (engine, recorder) = engine(&gw.base_url);
+        engine.register_device(registration()).unwrap();
+        let result = engine.handle_push_notification(PushCallPayload {
+            call_token: "tok-gone".into(),
+            caller_uri: "2000@pbx".into(),
+            caller_name: Some("Ann".into()),
+            gateway_url: gw.base_url.clone(),
+        });
+        (result, recorder)
+    }
+
+    fn is_ended_before_offer(result: &Result<CallOffer, MobileError>) -> bool {
+        matches!(result, Err(MobileError::CallFailed(m)) if m == ENDED_BEFORE_OFFER)
+    }
+
+    #[test]
+    fn a_push_for_a_call_answered_elsewhere_before_its_offer_ends_it_answered_elsewhere() {
+        let (result, recorder) = push_for_a_gone_offer(
+            200,
+            r#"{"status":"ended","reason":"cancelled","cancel_reason":"answered_elsewhere"}"#,
+        );
+        assert!(is_ended_before_offer(&result), "{result:?}");
+        let states = recorder.wait_for(1);
+        assert_eq!(states.len(), 1);
+        let info = &states[0];
+        assert_eq!(info.call_id, "incoming-tok-gone");
+        assert_eq!(info.state, CallState::Ended);
+        assert_eq!(info.direction, CallDirection::Inbound);
+        assert_eq!(info.remote_uri, "2000@pbx");
+        assert_eq!(info.end_reason, Some(EndReason::AnsweredElsewhere));
+        assert_eq!(info.cancel_reason, Some(CancelReason::AnsweredElsewhere));
+    }
+
+    #[test]
+    fn a_push_for_a_call_the_caller_gave_up_on_before_its_offer_ends_it_missed() {
+        let (result, recorder) =
+            push_for_a_gone_offer(200, r#"{"status":"ended","reason":"cancelled"}"#);
+        assert!(is_ended_before_offer(&result), "{result:?}");
+        let states = recorder.wait_for(1);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].end_reason, Some(EndReason::CallerCancelled));
+        assert_eq!(states[0].cancel_reason, None);
+    }
+
+    #[test]
+    fn a_missing_offer_for_a_call_not_known_to_have_ended_fails_as_before() {
+        for (code, body) in [
+            (200, r#"{"status":"unknown"}"#),
+            (200, r#"{"status":"pending"}"#),
+            (500, "{}"),
+            (200, "not json"),
+        ] {
+            let (result, recorder) = push_for_a_gone_offer(code, body);
+            assert!(
+                matches!(&result, Err(MobileError::CallFailed(m)) if m != ENDED_BEFORE_OFFER),
+                "{body}: {result:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(recorder.states().is_empty(), "{body}");
+        }
+    }
+
     #[test]
     fn a_pushed_call_coming_back_reaches_the_app_with_returning() {
         let gw = MockGateway::start(|req| {

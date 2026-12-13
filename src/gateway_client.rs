@@ -61,6 +61,24 @@ fn status_error(status: reqwest::StatusCode, otherwise: MobileError) -> MobileEr
     }
 }
 
+/// Why a call offer could not be fetched.
+#[derive(Debug)]
+pub(crate) enum OfferError {
+    /// No gateway instance has the offer (HTTP 404 from the last one asked).
+    NotFound,
+    Other(MobileError),
+}
+
+impl OfferError {
+    /// The error `get_call_offer` has always reported.
+    pub(crate) fn into_mobile(self) -> MobileError {
+        match self {
+            Self::NotFound => MobileError::CallFailed("no call offer (HTTP 404 Not Found)".into()),
+            Self::Other(e) => e,
+        }
+    }
+}
+
 /// A route's HTTP client, shared by every clone of the route so that
 /// [`GatewayClient::reset_connections`] replaces it for all of them.
 type ClientSlot = Arc<RwLock<reqwest::Client>>;
@@ -1043,6 +1061,18 @@ impl GatewayClient {
         token: &str,
         call_token: &str,
     ) -> Result<(CallOffer, Route, bool), MobileError> {
+        self.fetch_call_offer(token, call_token)
+            .await
+            .map_err(OfferError::into_mobile)
+    }
+
+    /// [`Self::get_call_offer`], telling apart an offer no instance has
+    /// (`OfferError::NotFound`): the call may have ended before the fetch.
+    pub(crate) async fn fetch_call_offer(
+        &self,
+        token: &str,
+        call_token: &str,
+    ) -> Result<(CallOffer, Route, bool), OfferError> {
         let path = format!("/v1/calls/{call_token}");
         // The instance holding the registration offered the call, so it is
         // asked first. A GET is safe to repeat, so a 404 (or a connect
@@ -1066,22 +1096,44 @@ impl GatewayClient {
                         r.target
                     );
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(OfferError::Other(e.into())),
             }
         }
-        let (resp, route) = found.ok_or(MobileError::NetworkError)?;
+        let (resp, route) = found.ok_or(OfferError::Other(MobileError::NetworkError))?;
 
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            log::warn!("Get call offer: no instance has the call");
+            return Err(OfferError::NotFound);
+        }
         if !resp.status().is_success() {
             log::error!("Get call offer failed: {}", resp.status());
-            return Err(status_error(
+            return Err(OfferError::Other(status_error(
                 resp.status(),
                 MobileError::CallFailed(format!("no call offer (HTTP {})", resp.status())),
-            ));
+            )));
         }
 
-        let body: GatewayCallOffer = read_json_capped(resp).await?;
+        let body: GatewayCallOffer = read_json_capped(resp).await.map_err(OfferError::Other)?;
         let malformed = has_malformed_originate(&body);
         Ok((offer_from(body), route, malformed))
+    }
+
+    /// The status of a call that has `ended`, from whichever instance still
+    /// reports it (the gateway keeps an ended call's status for a while);
+    /// `None` when no instance says it ended, or none could be asked.
+    pub(crate) async fn find_ended_status(
+        &self,
+        token: &str,
+        call_token: &str,
+    ) -> Option<CallStatusResponse> {
+        for route in self.routes() {
+            match self.get_call_status(&route, token, call_token).await {
+                Ok(status) if status.status == "ended" => return Some(status),
+                Ok(_) => {}
+                Err(e) => log::info!("Status of a call with no offer: {} ({e})", route.target),
+            }
+        }
+        None
     }
 
     /// Accept an incoming call by sending the SDP answer.
