@@ -233,6 +233,10 @@ struct GatewayCallOffer {
     /// place a call.
     #[serde(default)]
     x_aria_originate: Option<OriginateMarker>,
+    /// The INVITE's `X-Aria-Returning` header (`move`): the PBX is ringing
+    /// the user's own call back to them.
+    #[serde(default)]
+    x_aria_returning: Option<String>,
 }
 
 /// Whether the offer carried an originate marker that is not well formed.
@@ -263,6 +267,10 @@ fn offer_from(body: GatewayCallOffer) -> CallOffer {
             }
             ok
         }),
+        returning: body
+            .x_aria_returning
+            .as_deref()
+            .and_then(CallReturning::from_header),
     }
 }
 
@@ -1539,6 +1547,44 @@ mod tests {
         assert_eq!(ended.originate_refer.unwrap().id, ORIGINATE_ID);
         let none: CallStatusResponse = serde_json::from_str(r#"{"status":"active"}"#).unwrap();
         assert!(none.originate_refer.is_none());
+    }
+
+    fn offer_json(extra: &str) -> CallOffer {
+        let json = format!(
+            r#"{{"call_token":"t","caller_uri":"2000@pbx","caller_name":"Ann","sdp_offer":"v=0"{extra}}}"#
+        );
+        offer_from(serde_json::from_str(&json).unwrap())
+    }
+
+    #[test]
+    fn call_offer_carries_returning_for_a_failed_move() {
+        let offer = offer_json(r#","x_aria_returning":"move""#);
+        assert_eq!(offer.returning, Some(CallReturning::Move));
+        // The far party is the caller, exactly as the gateway reports it.
+        assert_eq!(offer.caller_uri, "2000@pbx");
+        assert_eq!(offer.caller_name.as_deref(), Some("Ann"));
+        assert!(offer.move_id.is_none());
+    }
+
+    #[test]
+    fn an_offer_without_returning_is_an_ordinary_call() {
+        assert_eq!(offer_json("").returning, None);
+        assert_eq!(offer_json(r#","x_aria_returning":null"#).returning, None);
+        assert_eq!(offer_json(r#","x_aria_returning":"  ""#).returning, None);
+    }
+
+    #[test]
+    fn returning_is_matched_without_regard_to_case() {
+        for v in ["MOVE", "Move", " move "] {
+            let offer = offer_json(&format!(r#","x_aria_returning":"{v}""#));
+            assert_eq!(offer.returning, Some(CallReturning::Move), "{v}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_returning_value_still_marks_the_call_as_coming_back() {
+        let offer = offer_json(r#","x_aria_returning":"park""#);
+        assert_eq!(offer.returning, Some(CallReturning::Other));
     }
 
     #[test]

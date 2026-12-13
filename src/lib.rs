@@ -4838,6 +4838,7 @@ mod tests {
             hold_return_id: None,
             hold_return_name: None,
             originate: None,
+            returning: None,
         }
     }
 

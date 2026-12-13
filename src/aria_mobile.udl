@@ -130,6 +130,19 @@ dictionary CallOffer {
     /// Accepting the offer then answers with inactive media and starts none.
     /// Never dial from this alone: wait for `fetch_originate_refer`.
     OriginateMarker? originate;
+    /// Set when the INVITE carries X-Aria-Returning: the PBX is ringing the
+    /// user's own call back to them (after a failed move). The caller is the
+    /// far party. Show "Your call is coming back"; it is still an incoming
+    /// call. An emergency call may come back several times.
+    CallReturning? returning = null;
+};
+
+/// Why the PBX is ringing a call back to the user (X-Aria-Returning).
+enum CallReturning {
+    /// `move`: a call move failed and the old device was already gone.
+    "Move",
+    /// A value this core does not know yet; still a call coming back.
+    "Other",
 };
 
 /// The request in a push or call offer: what the gateway will confirm.

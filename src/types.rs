@@ -63,6 +63,33 @@ pub struct CallOffer {
     /// media. The marker alone never authorizes a dial: only
     /// `fetch_originate_refer` does.
     pub originate: Option<OriginateMarker>,
+    /// Set when the INVITE carried `X-Aria-Returning`: the PBX is ringing
+    /// the user's own call back to them. The caller is the far party.
+    pub returning: Option<CallReturning>,
+}
+
+/// Why the PBX is ringing a call back to the user (`X-Aria-Returning`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallReturning {
+    /// `move`: a call move failed and the old device was already gone.
+    Move,
+    /// A value this core does not know yet; still a call coming back.
+    Other,
+}
+
+impl CallReturning {
+    /// The reason for an `X-Aria-Returning` value, compared without regard
+    /// to case or surrounding space; `None` when empty.
+    pub fn from_header(value: &str) -> Option<Self> {
+        let v = value.trim();
+        if v.is_empty() {
+            None
+        } else if v.eq_ignore_ascii_case("move") {
+            Some(Self::Move)
+        } else {
+            Some(Self::Other)
+        }
+    }
 }
 
 /// The PBX's originate request as the offer (and push) carry it.
