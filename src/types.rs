@@ -63,6 +63,33 @@ pub struct CallOffer {
     /// media. The marker alone never authorizes a dial: only
     /// `fetch_originate_refer` does.
     pub originate: Option<OriginateMarker>,
+    /// Set when the INVITE carried `X-Aria-Returning`: the PBX is ringing
+    /// the user's own call back to them. The caller is the far party.
+    pub returning: Option<CallReturning>,
+}
+
+/// Why the PBX is ringing a call back to the user (`X-Aria-Returning`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallReturning {
+    /// `move`: a call move failed and the old device was already gone.
+    Move,
+    /// A value this core does not know yet; still a call coming back.
+    Other,
+}
+
+impl CallReturning {
+    /// The reason for an `X-Aria-Returning` value, compared without regard
+    /// to case or surrounding space; `None` when empty.
+    pub fn from_header(value: &str) -> Option<Self> {
+        let v = value.trim();
+        if v.is_empty() {
+            None
+        } else if v.eq_ignore_ascii_case("move") {
+            Some(Self::Move)
+        } else {
+            Some(Self::Other)
+        }
+    }
 }
 
 /// The PBX's originate request as the offer (and push) carry it.
@@ -159,7 +186,7 @@ pub enum EndReason {
 
 impl EndReason {
     /// Map the gateway's `/status` `reason` for an ended call, or `fallback`
-    /// when it is absent or unrecognised.
+    /// when it is absent or unrecognized.
     pub fn from_gateway(reason: Option<&str>, fallback: EndReason) -> EndReason {
         match reason {
             Some("transferred") => EndReason::Transferred,
@@ -172,6 +199,35 @@ impl EndReason {
             Some("moved") => EndReason::Moved,
             Some("no_media") => EndReason::NoMedia,
             _ => fallback,
+        }
+    }
+}
+
+/// Why the PBX canceled an incoming call that rang here, as the gateway
+/// reports it (`cancel_reason` in `/status`, from the CANCEL's RFC 3326
+/// `Reason`). Only on the `Ended` of an unanswered incoming call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// `answered_elsewhere` (`SIP;cause=200`): another device or person
+    /// answered. Not a missed call; `end_reason` is `AnsweredElsewhere`.
+    AnsweredElsewhere,
+    /// `round_ended` (`SIP;cause=480`): one 30 s round of a call coming back
+    /// (`returning`) timed out and the PBX rings it again. File one missed
+    /// call for the rounds, not one per round.
+    RoundEnded,
+}
+
+impl CancelReason {
+    /// The reason for the gateway's `cancel_reason`, compared without regard
+    /// to case or surrounding space; `None` for anything else.
+    pub fn from_gateway(value: Option<&str>) -> Option<Self> {
+        let v = value?.trim();
+        if v.eq_ignore_ascii_case("answered_elsewhere") {
+            Some(Self::AnsweredElsewhere)
+        } else if v.eq_ignore_ascii_case("round_ended") {
+            Some(Self::RoundEnded)
+        } else {
+            None
         }
     }
 }
@@ -201,6 +257,9 @@ pub struct CallInfo {
     /// as configured). False until `Connected`, and on any call where the
     /// far side declined SRTP; see "Media encryption" in the README.
     pub encrypted: bool,
+    /// On the `Ended` of an unanswered incoming call the PBX canceled: why,
+    /// when the gateway said. `None` otherwise (the caller gave up).
+    pub cancel_reason: Option<CancelReason>,
 }
 
 /// Audio codec selection.
@@ -328,6 +387,28 @@ pub struct CallStatusResponse {
     /// On `active`, and kept on `ended` for a while.
     #[serde(default)]
     pub originate_refer: Option<OriginateRefer>,
+    /// With `"reason": "cancelled"`: why the PBX canceled the ringing call
+    /// (`answered_elsewhere`, `round_ended`). Absent from older gateways and
+    /// when the CANCEL gave no reason.
+    #[serde(default)]
+    pub cancel_reason: Option<String>,
+}
+
+impl CallStatusResponse {
+    /// Why an unanswered incoming call ended, and the CANCEL's reason: a
+    /// call answered elsewhere is `AnsweredElsewhere`, not `CallerCancelled`.
+    pub fn incoming_end(&self) -> (EndReason, Option<CancelReason>) {
+        let cancel = if self.reason.as_deref() == Some("cancelled") {
+            CancelReason::from_gateway(self.cancel_reason.as_deref())
+        } else {
+            None
+        };
+        let reason = match cancel {
+            Some(CancelReason::AnsweredElsewhere) => EndReason::AnsweredElsewhere,
+            _ => EndReason::from_gateway(self.reason.as_deref(), EndReason::CallerCancelled),
+        };
+        (reason, cancel)
+    }
 }
 
 /// Errors from the mobile engine.
