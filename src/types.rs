@@ -373,15 +373,18 @@ pub struct PushCallPayload {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct CallStatusResponse {
     pub status: String,
-    /// Reason the call ended (if status == "ended")
+    /// Reason the call ended (if status == "ended"). Like every optional
+    /// field here, a value of the wrong type is read as absent rather than
+    /// making the whole status unreadable.
+    #[serde(default, deserialize_with = "lenient_string")]
     pub reason: Option<String>,
     /// On an active call after a transfer was accepted: "pending"
     /// while the PBX works on it, "failed" when its NOTIFY reported a
     /// failure. Absent on a gateway that does not report transfer outcomes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub transfer: Option<String>,
     /// The SIP status of a failed transfer.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u16")]
     pub transfer_code: Option<u16>,
     /// The call the PBX asked the app to place, once its REFER was accepted.
     /// On `active`, and kept on `ended` for a while.
@@ -389,9 +392,34 @@ pub struct CallStatusResponse {
     pub originate_refer: Option<OriginateRefer>,
     /// With `"reason": "cancelled"`: why the PBX canceled the ringing call
     /// (`answered_elsewhere`, `round_ended`). Absent from older gateways and
-    /// when the CANCEL gave no reason.
-    #[serde(default)]
+    /// when the CANCEL gave no reason. Only a label, so a value that is not a
+    /// string is dropped rather than making the whole status unreadable.
+    #[serde(default, deserialize_with = "lenient_string")]
     pub cancel_reason: Option<String>,
+}
+
+/// An optional number field read leniently: anything but a whole number that
+/// fits in a `u16` is `None`.
+pub(crate) fn lenient_u16<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok()))
+}
+
+/// An optional string field read leniently: anything but a string is `None`.
+pub(crate) fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 impl CallStatusResponse {
