@@ -78,7 +78,7 @@ Allocate the ID before scheduling the worker. Call `engine.hangup` with that ID 
 Audio flows between the phone and the negotiated endpoint, often a PBX relay. The HTTP gateway carries signaling. The core offers Opus, PCMU, PCMA, G.722 and G.729, and negotiates telephone events for DTMF. The mobile build uses platform audio devices. For [one-to-one video](docs/video.md), the core negotiates H.264 or VP8 and moves compressed pictures over a separate RTP/RTCP pair. The phone app owns camera permission, explicit sharing, the encoder and the display.
 
 - **Encryption** — Use `CallInfo.encrypted` for the negotiated audio state. Plain RTP is possible. [Show it clearly](docs/integration.md#media-encryption).
-- **Network changes** — Move the call from Wi-Fi to cellular with a new media address. [Follow the rebind sequence](docs/integration.md#network-changes).
+- **Audio processing** — Attach an optional [per-call PCM filter](docs/integration.md#optional-pcm-filters) to either direction in a Rust host. The platform retains control of the audio devices.\n- **Network changes** — Move the call from Wi-Fi to cellular with a new media address. [Follow the rebind sequence](docs/integration.md#network-changes).
 - **Call quality** — Read jitter, loss, recent packet timing and audio gaps with [`call_stats`](docs/integration.md#call-stats).
 - **Call control** — [Pull a call onto this phone](docs/integration.md#move-a-call-between-devices), [transfer it](docs/integration.md#attended-transfer) or [accept an incoming push](docs/integration.md#incoming-via-push).
 

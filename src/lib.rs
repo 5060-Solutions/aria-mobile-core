@@ -6,6 +6,7 @@
 //! - RTP media session management (codec encode/decode, SRTP)
 //! - UniFFI bindings for Swift (iOS) and Kotlin (Android)
 
+mod audio_filter;
 #[cfg(test)]
 mod audit_tests;
 mod auth;
@@ -31,6 +32,7 @@ use std::time::{Duration, Instant};
 
 pub mod ai;
 
+pub use audio_filter::{AudioFilterHandle, AudioFilterTarget, PcmFilter};
 use events::{CallEvents, Dispatcher};
 use gateway_client::{OfferError, Route};
 pub use media::PlatformAudioBridge;
@@ -1184,6 +1186,20 @@ impl AriaMobileEngine {
         preferred_codecs: Vec<AudioCodec>,
     ) -> Result<CallInfo, MobileError> {
         self.accept_video_call(call_token, preferred_codecs, Vec::new())
+    }
+
+    /// A Rust-only hook for optional in-process DSP. Capture the target
+    /// before preparing the filters. An ended dialog can never be reused.
+    pub fn audio_filter_target(&self, call_id: &str) -> Option<Arc<AudioFilterTarget>> {
+        let calls = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let call = calls.get(call_id)?;
+        if call.info.state != CallState::Connected || call.info.in_conference {
+            return None;
+        }
+        Some(call.media.as_ref()?.filters.clone())
     }
 
     pub fn video_session(&self, call_id: String) -> Option<Arc<VideoSession>> {

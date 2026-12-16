@@ -149,6 +149,51 @@ A live call whose audio stops arriving is *recovering*: after `notify_network_ch
 
 `CallInfo.codec` carries the negotiated codec's SDP name (`PCMU`, `PCMA`, `opus`, `G729`, `G722`) once the call has media. Add `G722` to the preferred codecs to enable wideband G.722. Its static payload type is 9. Timestamps, telephone events and jitter use 8 kHz while audio callbacks and recordings use 16 kHz (320 samples per 20 ms frame).
 
+## Optional PCM filters
+
+A Rust host can attach one microphone processor, one speaker processor, or
+both to a connected one-to-one call. The interface lives entirely inside
+the native library. A standard Swift or Kotlin build adds no filter,
+model files, network requests or extra buffering.
+
+```rust
+use aria_mobile_core::{AriaMobileEngine, AudioFilterHandle, PcmFilter};
+
+fn install(
+    engine: &AriaMobileEngine,
+    call: &str,
+    prepare: impl FnOnce() -> Box<dyn PcmFilter>,
+) -> Option<AudioFilterHandle> {
+    let target = engine.audio_filter_target(call)?;
+    let capture = prepare();
+    target.attach(Some(capture), None)
+}
+```
+
+1. Obtain the target before doing slow setup. It belongs to this media
+   session and becomes unusable when the call ends. Audio flows normally
+   while the host prepares the processors. A second owner is refused.
+2. Keep the returned handle on a control thread. Drop it there to detach
+   and destroy both processors. `ended()` tells the owner when the core
+   has stopped the session. Release the handle even after hangup.
+3. Implement `process` and `reset` without waiting, allocating, loading
+   models, logging, or calling back into the engine. Busy slots pass the
+   original frame through. Expensive DSP should use bounded queues and a
+   time-aligned fallback. The host owns the processing delay.
+
+The microphone receives mono `i16` PCM after platform capture, before
+encoding. The speaker receives decoded PCM before playback. The rates
+are 8 kHz for G.711 and G.729, 16 kHz for G.722 and 48 kHz for Opus.
+Check the actual slice length. G.722 has a separate 8 kHz RTP clock.
+Recording and transcription, when separately enabled, see the processed
+signal. The recording consent tone is mixed afterwards on the transmit path.
+
+Early media and conference mixes bypass the filters. Mute resets capture.
+Hold, resume, conference transitions and media changes invalidate delayed
+audio. After a discontinuity or a gap over 120 ms, `reset` runs before the
+next input. A microphone read begun before enabling cannot feed the new
+processor. In-flight output is discarded when its generation changes.
+
 ## Call stats
 
 `call_stats(call_id)` returns live quality figures for a call with media, for an in-call stats view; read it about once a second while the view is open. Everything is measured on the phone, from the RTP it sends and receives:

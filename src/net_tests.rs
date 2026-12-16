@@ -24,6 +24,7 @@ use super::*;
 
 /// The PBX side of the call's media.
 struct Relay {
+    codec: AudioCodec,
     socket: Arc<UdpSocket>,
     /// Where it sends and the only source it accepts.
     signaled: Arc<Mutex<Option<SocketAddr>>>,
@@ -52,11 +53,21 @@ struct RelaySrtp {
 
 impl Relay {
     fn start() -> Arc<Self> {
+        let tone = (0..160)
+            .map(|i| if i % 2 == 0 { 0x10 } else { 0x90 })
+            .collect();
+        Self::with_audio(AudioCodec::Pcmu, vec![tone])
+    }
+
+    /// Repeat a sequence of pre-encoded 20 ms audio frames on the test call.
+    fn with_audio(codec: AudioCodec, payloads: Vec<Vec<u8>>) -> Arc<Self> {
+        assert!(!payloads.is_empty());
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         socket
             .set_read_timeout(Some(Duration::from_millis(5)))
             .unwrap();
         let relay = Arc::new(Self {
+            codec,
             socket,
             signaled: Arc::default(),
             from_ports: Arc::default(),
@@ -65,12 +76,16 @@ impl Relay {
             srtp: Arc::default(),
             undecryptable: Arc::default(),
         });
-        let r = Arc::clone(&relay);
+        let weak = Arc::downgrade(&relay);
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
             let mut seq: u16 = 1;
             let mut next_send = Instant::now();
-            while !r.stop.load(Ordering::Relaxed) {
+            let mut timestamp = codec.clock_rate() / 50;
+            while let Some(r) = weak.upgrade() {
+                if r.stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 if let Ok((n, from)) = r.socket.recv_from(&mut buf) {
                     if n >= 12 {
                         if *r.signaled.lock().unwrap() == Some(from) {
@@ -91,7 +106,14 @@ impl Relay {
                     next_send += Duration::from_millis(20);
                     let to = *r.signaled.lock().unwrap();
                     if let Some(to) = to {
-                        let mut packet = pcmu_tone(seq);
+                        let payload = &payloads[usize::from(seq.wrapping_sub(1)) % payloads.len()];
+                        let mut packet = Vec::with_capacity(12 + payload.len() + 10);
+                        packet.extend_from_slice(&[0x80, codec.payload_type()]);
+                        packet.extend_from_slice(&seq.to_be_bytes());
+                        packet.extend_from_slice(&timestamp.to_be_bytes());
+                        packet.extend_from_slice(&0x5eed_u32.to_be_bytes());
+                        packet.extend_from_slice(payload);
+                        timestamp = timestamp.wrapping_add(codec.clock_rate() / 50);
                         if let Some(ctx) = r.srtp.lock().unwrap().out.as_mut() {
                             packet = ctx.protect_rtp(&packet).unwrap();
                         }
@@ -159,10 +181,18 @@ impl Relay {
         } else {
             ("RTP/AVP", String::new())
         };
+        let pt = self.codec.payload_type();
+        let channels = if self.codec == AudioCodec::Opus {
+            "/2"
+        } else {
+            ""
+        };
         format!(
             "v=0\r\no=pbx 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
-             m=audio {} {profile} 0\r\na=rtpmap:0 PCMU/8000\r\n{crypto}a=sendrecv\r\n",
-            self.port()
+             m=audio {} {profile} {pt}\r\na=rtpmap:{pt} {}/{}{channels}\r\n{crypto}a=sendrecv\r\n",
+            self.port(),
+            self.codec.name(),
+            self.codec.clock_rate()
         )
     }
 
@@ -205,16 +235,6 @@ impl Drop for Relay {
     }
 }
 
-/// A PCMU packet carrying a loud tone (not silence).
-fn pcmu_tone(seq: u16) -> Vec<u8> {
-    let mut p = vec![0x80, 0x00];
-    p.extend_from_slice(&seq.to_be_bytes());
-    p.extend_from_slice(&(u32::from(seq) * 160).to_be_bytes());
-    p.extend_from_slice(&0x5eed_u32.to_be_bytes());
-    p.extend((0..160).map(|i| if i % 2 == 0 { 0x10 } else { 0x90 }));
-    p
-}
-
 // ── Fake gateway instance ─────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -243,6 +263,17 @@ struct InstanceState {
 
 /// One gateway instance on loopback.
 struct Instance(Arc<InstanceState>);
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        self.0.video.stop();
+        if self.0.alive.swap(false, Ordering::SeqCst) {
+            // Drop also runs during a panic. Wake accept without asserting
+            // or waiting for any of the connection handlers to finish.
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.0.port));
+        }
+    }
+}
 
 impl Instance {
     fn start(name: &str) -> Self {
@@ -1439,4 +1470,65 @@ fn encrypted_video_and_audio_flow_on_the_same_mobile_call_until_hangup() {
     assert!(tx.info().ended);
     assert!(!tx.send_frame(key, 50_000));
     gw.0.video.stop();
+}
+
+#[test]
+fn call_audio_filters_are_optional_and_bound_to_one_encrypted_session() {
+    struct Silence(Arc<AtomicUsize>);
+    impl PcmFilter for Silence {
+        fn reset(&mut self) {}
+        fn process(&mut self, pcm: &mut [i16], rate: u32) {
+            assert_eq!(rate, 8000);
+            assert_eq!(pcm.len(), 160);
+            self.0.fetch_add(1, Ordering::Release);
+            pcm.fill(0);
+        }
+    }
+    let gw = Instance::start("filter");
+    let relay = Relay::start();
+    relay.use_srtp(true);
+    gw.with_relay(&relay);
+    let (engine, _, speaker) = engine(&[&gw]);
+    engine.register_device(registration()).unwrap();
+    assert!(engine.audio_filter_target("missing").is_none());
+    let id = call(&engine);
+    let target = engine.audio_filter_target(&id).unwrap();
+    let deadline = Duration::from_secs(3);
+    wait_until("normal unfiltered call", deadline, || tone(&speaker) >= 3);
+    let tx = Arc::new(AtomicUsize::new(0));
+    let rx = Arc::new(AtomicUsize::new(0));
+    let handle = target
+        .attach(
+            Some(Box::new(Silence(tx.clone()))),
+            Some(Box::new(Silence(rx.clone()))),
+        )
+        .unwrap();
+    wait_until("both filters", deadline, || {
+        tx.load(Ordering::Acquire) >= 3 && rx.load(Ordering::Acquire) >= 3
+    });
+    let audible = tone(&speaker);
+    engine.set_mute(id.clone(), true).unwrap();
+    let before = rx.load(Ordering::Acquire);
+    wait_until("playback during mute", deadline, || {
+        rx.load(Ordering::Acquire) >= before + 3
+    });
+    let muted = tx.load(Ordering::Acquire);
+    wait_until("continued playout", deadline, || {
+        rx.load(Ordering::Acquire) >= before + 6
+    });
+    assert_eq!(muted, tx.load(Ordering::Acquire));
+    assert_eq!(tone(&speaker), audible);
+    engine.set_mute(id.clone(), false).unwrap();
+    wait_until("capture resumes", deadline, || {
+        tx.load(Ordering::Acquire) > muted
+    });
+    drop(handle);
+    wait_until("restored audio", deadline, || tone(&speaker) >= audible + 3);
+    let handle = target.attach(None, Some(Box::new(Silence(rx)))).unwrap();
+    engine.hangup(id.clone()).unwrap();
+    assert!(handle.ended());
+    drop(handle);
+    assert!(target.attach(Some(Box::new(Silence(tx))), None).is_none());
+    assert!(engine.audio_filter_target(&id).is_none());
+    assert_eq!(relay.undecryptable.load(Ordering::Relaxed), 0);
 }

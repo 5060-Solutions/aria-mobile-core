@@ -57,6 +57,7 @@ pub type AiTap = std::sync::Arc<aria_ai_core::session::CallSession>;
 /// A media session for mobile — processes RTP with platform audio bridge.
 pub struct MobileMediaSession {
     pub(crate) video: crate::video::VideoSlot,
+    pub(crate) filters: Arc<crate::AudioFilterTarget>,
     /// The RTP socket. Replaced by [`Rebinder::rebind`] after a network
     /// change; both RTP threads read it per packet, so they move with it.
     rtp_socket: SocketSlot,
@@ -168,6 +169,7 @@ fn current_socket(slot: &SocketSlot) -> Arc<UdpSocket> {
 /// Holds only shared handles, so it is used without the call map locked.
 #[derive(Clone)]
 pub struct Rebinder {
+    filters: Arc<crate::AudioFilterTarget>,
     video: crate::video::VideoSlot,
     socket: SocketSlot,
     local_port: Arc<AtomicU16>,
@@ -274,6 +276,7 @@ impl Rebinder {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             Arc::new(socket),
         );
+        self.filters.reset();
         self.local_port.store(port, Ordering::Relaxed);
         *locked(&self.passes.route) = Some(local_interface_ip_towards(None).await);
         log::info!(
@@ -342,6 +345,7 @@ impl Rebinder {
                 *locked(&self.remote_addr) = addr;
             }
         }
+        self.filters.reset();
         let local = locked(&self.srtp.local_key).clone();
         let Some(local) = local else {
             return false;
@@ -427,7 +431,7 @@ type ConferenceSlot = Arc<Mutex<Option<(Arc<Conference>, usize)>>>;
 
 impl Drop for MobileMediaSession {
     fn drop(&mut self) {
-        self.video.stop();
+        self.stop();
     }
 }
 
@@ -448,6 +452,7 @@ impl MobileMediaSession {
 
         Ok(Self {
             video: crate::video::VideoSlot::default(),
+            filters: Arc::default(),
             rtp_socket: Arc::new(std::sync::RwLock::new(Arc::new(socket))),
             remote_addr: Arc::new(Mutex::new(remote_addr)),
             local_port: Arc::new(AtomicU16::new(local_port)),
@@ -526,6 +531,7 @@ impl MobileMediaSession {
     pub fn rebinder(&self) -> Rebinder {
         Rebinder {
             video: self.video.clone(),
+            filters: self.filters.clone(),
             socket: Arc::clone(&self.rtp_socket),
             local_port: Arc::clone(&self.local_port),
             remote_addr: Arc::clone(&self.remote_addr),
@@ -609,6 +615,7 @@ impl MobileMediaSession {
             let rx_codec = Arc::clone(&self.codec);
             let socket = self.rtp_socket.clone();
             let running = self.running.clone();
+            let filters = self.filters.clone();
             let on_hold = self.on_hold.clone();
             let remote_addr = self.remote_addr.clone();
             let pkts_rx = self.packets_received.clone();
@@ -696,6 +703,7 @@ impl MobileMediaSession {
                             );
                         }
 
+                        let playback = filters.playback();
                         // Symmetric RTP: learn the remote address from the
                         // FIRST packet, then hold it.
                         //
@@ -793,6 +801,17 @@ impl MobileMediaSession {
                             && rx_generation.load(Ordering::Acquire) == generation
                             && running.load(Ordering::Acquire)
                         {
+                            let conference = locked(&conference_rx).clone();
+                            if conference.is_none() && confirmed.load(Ordering::Acquire) {
+                                playback.process(&mut pcm, sample_rate);
+                            }
+                            if on_hold.load(Ordering::Acquire)
+                                || !running.load(Ordering::Acquire)
+                                || rx_paused.load(Ordering::Acquire)
+                                || rx_generation.load(Ordering::Acquire) != generation
+                            {
+                                continue;
+                            }
                             // Calculate RMS audio level
                             let sum: f64 = pcm.iter().map(|&s| (s as f64) * (s as f64)).sum();
                             let rms = (sum / pcm.len() as f64).sqrt();
@@ -827,10 +846,6 @@ impl MobileMediaSession {
 
                             // In a conference the mixer owns the speaker: it
                             // plays the sum of both far ends, once per frame.
-                            let conference = conference_rx
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone();
                             match conference {
                                 Some((conference, leg)) => conference.push_rx(leg, &pcm),
                                 None => {
@@ -865,6 +880,7 @@ impl MobileMediaSession {
         {
             let socket = self.rtp_socket.clone();
             let running = self.running.clone();
+            let filters = self.filters.clone();
             let muted = self.muted.clone();
             let on_hold = self.on_hold.clone();
             let remote_addr = self.remote_addr.clone(); // shared with RX for symmetric RTP
@@ -914,6 +930,7 @@ impl MobileMediaSession {
                             late_sends.fetch_add(1, Ordering::Relaxed);
                         }
 
+                        let capture = filters.capture();
                         let remote = *remote_addr
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -937,7 +954,7 @@ impl MobileMediaSession {
                             let mic = if muted.load(Ordering::Relaxed) {
                                 vec![0i16; frame_samples as usize]
                             } else {
-                                let captured = capture_frame(
+                                let mut captured = capture_frame(
                                     &*bridge,
                                     sample_rate,
                                     frame_samples,
@@ -945,9 +962,25 @@ impl MobileMediaSession {
                                     &fallbacks_tx,
                                 )
                                 .await;
-                                if captured.is_empty() {
+                                // Capture can wait on the platform for a frame. Recheck
+                                // the call before handing it to any processor.
+                                if captured.is_empty()
+                                    || muted.load(Ordering::Acquire)
+                                    || on_hold.load(Ordering::Acquire)
+                                    || !running.load(Ordering::Acquire)
+                                {
+                                    filters.reset_mic();
                                     vec![0i16; frame_samples as usize]
                                 } else {
+                                    if conference.is_none() {
+                                        capture.process(&mut captured, sample_rate);
+                                    }
+                                    if muted.load(Ordering::Acquire)
+                                        || on_hold.load(Ordering::Acquire)
+                                        || !running.load(Ordering::Acquire)
+                                    {
+                                        captured.fill(0);
+                                    }
                                     // Calculate TX audio level
                                     let sum: f64 =
                                         captured.iter().map(|&s| (s as f64) * (s as f64)).sum();
@@ -1065,6 +1098,14 @@ impl MobileMediaSession {
                             }
                         }
 
+                        if !running.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // Capture can span a re-offer. Never send that frame
+                        // to an address that no longer owns the call.
+                        if capture.changed() && *locked(&remote_addr) != remote {
+                            continue;
+                        }
                         // Send, from the current socket (a rebind takes
                         // effect from the next frame).
                         if let Err(e) = current_socket(&socket).send_to(&packet, remote).await {
@@ -1082,7 +1123,8 @@ impl MobileMediaSession {
     }
 
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::Release);
+        self.filters.stop();
         self.video.stop();
     }
 
@@ -1095,6 +1137,8 @@ impl MobileMediaSession {
     /// Both sessions must be off hold for audio to flow; a held leg is
     /// silence both ways, as outside a conference.
     pub fn join_conference(first: &MobileMediaSession, second: &MobileMediaSession) {
+        first.filters.reset();
+        second.filters.reset();
         first.video.conference(true);
         second.video.conference(true);
         let conference = Arc::new(Conference::new(
@@ -1139,6 +1183,7 @@ impl MobileMediaSession {
     /// Leave the local conference, if in one. From the next frame this
     /// session plays and captures on its own again.
     pub fn leave_conference(&self) {
+        self.filters.reset();
         self.video.conference(false);
         *self
             .conference
@@ -1147,7 +1192,9 @@ impl MobileMediaSession {
     }
 
     pub fn set_mute(&self, muted: bool) {
-        self.muted.store(muted, Ordering::Relaxed);
+        if self.muted.swap(muted, Ordering::AcqRel) != muted {
+            self.filters.reset_mic();
+        }
     }
 
     /// Hold or resume the call. While held, the RTP loops keep running (the
@@ -1158,7 +1205,9 @@ impl MobileMediaSession {
     /// active call may use it.
     pub fn set_hold(&self, on_hold: bool) {
         self.video.hold(on_hold);
-        self.on_hold.store(on_hold, Ordering::Relaxed);
+        if self.on_hold.swap(on_hold, Ordering::AcqRel) != on_hold {
+            self.filters.reset();
+        }
         if on_hold {
             // A held call does not own the speaker, and nothing counts as
             // missing audio while held.
@@ -1418,6 +1467,7 @@ impl MobileMediaSession {
         }
         self.apply_remote_sdp(sdp)?;
         if changed {
+            self.filters.reset();
             self.update_remote(addr);
             self.set_codec(codec);
             self.rx_generation.fetch_add(1, Ordering::Release);
