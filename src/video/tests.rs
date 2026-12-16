@@ -298,3 +298,80 @@ async fn authenticated_camera_discards_wrong_peer_forgery_and_replay_across_hold
     assert_eq!(track.info().received_packets, 3);
     assert!(track.receive_frame().is_none());
 }
+
+/// Exercise the very first fragmented picture while the socket tasks are
+/// starting on separate workers. Useful on phones and in congested emulators.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "stress test with 200 independent SRTP calls"]
+async fn first_encrypted_picture_both_directions_under_load() {
+    let mut refreshed = 0;
+    for attempt in 0..100 {
+        for codec in [VideoCodec::H264, VideoCodec::Vp8] {
+            let (a, b, _) = pair(codec, true).await;
+            let local = a.active().unwrap();
+            let remote = b.active().unwrap();
+            let picture = picture(codec);
+            for side in [&local, &remote] {
+                assert!(side.set_sending(true));
+                assert!(side.take_keyframe_request());
+            }
+            assert!(local.send_frame(picture.clone(), 0));
+            assert!(remote.send_frame(picture.clone(), 0));
+            let (mut l, mut r) = (None, None);
+            let mut sent = [false; 2];
+            let start = std::time::Instant::now();
+            let ok = timeout(Duration::from_millis(500), async {
+                while l.is_none() || r.is_none() {
+                    if l.is_none() {
+                        l = local.receive_frame();
+                    }
+                    if r.is_none() {
+                        r = remote.receive_frame();
+                    }
+                    // Concurrent first writes on Android loopback can lose
+                    // one datagram. As in the phone encoder, only a fresh
+                    // local keyframe request permits another capture.
+                    if start.elapsed() >= Duration::from_millis(42) {
+                        for (i, side) in [&local, &remote].into_iter().enumerate() {
+                            if !sent[i] && side.info().dropped_frames == 1 {
+                                assert_eq!(side.info().sent_packets, 0);
+                                assert!(side.take_keyframe_request());
+                                let mut next = picture.clone();
+                                next[24] = 0x42;
+                                assert!(side.send_frame(next, 42_000));
+                                sent[i] = true;
+                                refreshed += 1;
+                            }
+                        }
+                    }
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .is_ok();
+            assert!(
+                ok,
+                "{codec:?} {attempt}: received {}/{} local {:?}, peer {:?}",
+                l.is_some(),
+                r.is_some(),
+                local.info(),
+                remote.info()
+            );
+            for (frame, replacement) in [(l.unwrap(), sent[1]), (r.unwrap(), sent[0])] {
+                let mut expected = picture.clone();
+                if replacement {
+                    expected[24] = 0x42;
+                }
+                assert!(frame.keyframe);
+                assert_eq!(frame.data, expected);
+            }
+            for side in [&local, &remote] {
+                assert_eq!(side.info().sent_packets, 4);
+                assert_eq!(side.info().received_packets, 4);
+            }
+            a.stop();
+            b.stop();
+        }
+    }
+    eprintln!("200 encrypted starts, 400 pictures, {refreshed} requested replacements");
+}

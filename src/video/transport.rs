@@ -489,29 +489,40 @@ impl Channel {
                 lock(&self.state).lost_capture();
                 return;
             }
-            if self.sockets.rtp().writable().await.is_err() {
-                return;
+            // Writable readiness can be a false positive. Bound the whole
+            // picture, never hold a consent lock while waiting, and never
+            // seal a packet a second time after WouldBlock.
+            let socket = self.sockets.rtp();
+            let deadline = tokio::time::Instant::from_std(frame.queued + MAX_AGE);
+            loop {
+                let ready = tokio::time::timeout_at(deadline, socket.writable()).await;
+                let mut state = lock(&self.state);
+                // Keep the last consent check and nonblocking write atomic
+                // with respect to hold, hangup, and a camera-off action.
+                if !state.active(self.generation)
+                    || !state.info.sending
+                    || state.capture_generation != frame.generation
+                {
+                    return;
+                }
+                if !matches!(ready, Ok(Ok(()))) || frame.queued.elapsed() > MAX_AGE {
+                    state.lost_capture();
+                    return;
+                }
+                match socket.try_send_to(&self.wire, self.peer.address) {
+                    Ok(n) if n == self.wire.len() => {
+                        state.info.sent_packets += 1;
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    // Treat a failed write like a dropped capture. The next
+                    // camera frame must be independent of this picture.
+                    _ => {
+                        state.lost_capture();
+                        return;
+                    }
+                }
             }
-            // The last consent check and nonblocking write are atomic
-            // with respect to hold, hangup, and a camera-off action.
-            let mut state = lock(&self.state);
-            if !state.active(self.generation)
-                || !state.info.sending
-                || state.capture_generation != frame.generation
-            {
-                return;
-            }
-            if frame.queued.elapsed() > MAX_AGE
-                || self
-                    .sockets
-                    .rtp()
-                    .try_send_to(&self.wire, self.peer.address)
-                    .is_err()
-            {
-                state.lost_capture();
-                return;
-            }
-            state.info.sent_packets += 1;
             self.packets = self.packets.wrapping_add(1);
             self.octets = self.octets.wrapping_add(packet.payload.len() as u32);
         }

@@ -55,9 +55,19 @@ Starting video mid-call or mixing a video conference is outside this API.
 ```sh
 cargo test video -- --test-threads=1
 cargo test encrypted_video_and_audio_flow_on_the_same_mobile_call_until_hangup
+cargo test first_encrypted_picture_both_directions_under_load -- --ignored --nocapture
 ```
 
 The tests use local UDP sockets, synthetic encoded frames, a test gateway
 and a test relay. They cover SRTP replay, authentication, rekeying, hold,
 camera consent, SDP fallback and simultaneous audio. Test real encoding,
 camera orientation, permissions, heat and battery in the host apps.
+
+
+The last test starts 200 encrypted calls with both cameras sending at once.
+On Android loopback the first UDP write sometimes fails. A failed capture
+asks the encoder for a new keyframe. Poll `take_keyframe_request` before
+encoding each picture, including the first. The stress test counts any
+requested replacements and checks the next picture arrived in both
+directions. It fails if a sender silently drops a picture or needs more
+than one replacement. Outbound writes share a 180 ms deadline per picture.
