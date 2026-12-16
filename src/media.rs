@@ -5095,9 +5095,14 @@ mod handover_tests {
         let mut dec = rtp_engine::codec::create_decoder(rtp_engine::CodecType::Pcmu).unwrap();
         let mut buf = [0_u8; 2048];
         let mut sent = 0;
-        while let Ok(Ok((len, _))) =
-            tokio::time::timeout(Duration::from_millis(30), peer.recv_from(&mut buf)).await
-        {
+        // The sender stays live at 20 ms. A 30 ms gap may never arrive.
+        // Sample at most the 65 frames due during the 1.3 s above.
+        while sent < 65 {
+            let Ok(Ok((len, _))) =
+                tokio::time::timeout(Duration::from_millis(30), peer.recv_from(&mut buf)).await
+            else {
+                break;
+            };
             let mut pcm = Vec::new();
             dec.decode(&buf[12..len], &mut pcm);
             assert!(ulaw_silent(&pcm), "the beep went out on the wire");
