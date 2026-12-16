@@ -64,7 +64,13 @@ pub struct MobileMediaSession {
     local_port: Arc<AtomicU16>,
     /// What the call is on. Set at offer time from the first preference,
     /// then from the answer: the far end may pick another codec of the offer.
-    codec: Mutex<AudioCodec>,
+    codec: Arc<Mutex<AudioCodec>>,
+    // One RX loop survives provisional and final responses. TX only starts
+    // when the final response has won the race with a hangup.
+    rx_started: AtomicBool,
+    tx_started: Arc<AtomicBool>,
+    rx_paused: Arc<AtomicBool>,
+    rx_generation: Arc<AtomicU64>,
     muted: Arc<AtomicBool>,
     on_hold: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -334,7 +340,7 @@ impl Rebinder {
         let Some(local) = local else {
             return false;
         };
-        match rtp_engine::srtp::parse_sdp_crypto(sdp) {
+        match audio_crypto(sdp) {
             Some(remote) => {
                 if let Err(e) = self.srtp.install(&local, &remote) {
                     log::warn!(
@@ -432,7 +438,11 @@ impl MobileMediaSession {
             rtp_socket: Arc::new(std::sync::RwLock::new(Arc::new(socket))),
             remote_addr: Arc::new(Mutex::new(remote_addr)),
             local_port: Arc::new(AtomicU16::new(local_port)),
-            codec: Mutex::new(codec),
+            codec: Arc::new(Mutex::new(codec)),
+            rx_started: AtomicBool::new(false),
+            tx_started: Arc::new(AtomicBool::new(false)),
+            rx_paused: Arc::new(AtomicBool::new(false)),
+            rx_generation: Arc::new(AtomicU64::new(0)),
             muted: Arc::new(AtomicBool::new(false)),
             on_hold: Arc::new(AtomicBool::new(false)),
             running: Arc::clone(&running),
@@ -525,8 +535,8 @@ impl MobileMediaSession {
         *locked(&self.codec)
     }
 
-    /// Move the call to the codec the far end's answer chose. Must be applied
-    /// before the RTP threads start: they take the codec once.
+    /// Choose the answered codec before sending. During early media the
+    /// receive loop can move to another codec on a forked final answer.
     ///
     /// The offer lists every codec we accept but the session starts on the
     /// first; a PBX that bridges to a carrier on G.711 answers with that, and
@@ -551,20 +561,39 @@ impl MobileMediaSession {
 
     /// Start the RTP receive and send loops with a platform audio bridge.
     pub fn start_with_bridge(&self, bridge: Arc<dyn PlatformAudioBridge>) {
+        self.start_audio(bridge, false);
+    }
+
+    pub(crate) fn start_early(&self, bridge: Arc<dyn PlatformAudioBridge>) {
+        self.start_audio(bridge, true);
+    }
+
+    pub(crate) fn pause_early(&self) {
+        self.rx_paused.store(true, Ordering::Release);
+    }
+
+    fn start_audio(&self, bridge: Arc<dyn PlatformAudioBridge>, receive_only: bool) {
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
         let codec = self.codec();
         let codec_type = codec.to_rtp_codec();
         let sample_rate = codec.clock_rate();
-        // The codec is final now (the answer may have changed it), and so is
-        // its RTP clock; the stats start from here.
-        *locked(&self.rx_quality) =
-            crate::quality::RxQuality::new(sample_rate, std::time::Instant::now());
+        self.rx_paused.store(false, Ordering::Release);
         let frame_samples: u32 = match codec {
             AudioCodec::Opus => 960, // 20ms at 48kHz
             _ => 160,                // 20ms at 8kHz
         };
 
         // ── RX thread: receive RTP → decode → platform playback ──
-        {
+        if !self.rx_started.swap(true, Ordering::AcqRel) {
+            *locked(&self.rx_quality) =
+                crate::quality::RxQuality::new(sample_rate, std::time::Instant::now());
+            let confirmed = Arc::clone(&self.tx_started);
+            let rx_paused = Arc::clone(&self.rx_paused);
+            let rx_generation = Arc::clone(&self.rx_generation);
+            let mut generation = rx_generation.load(Ordering::Acquire);
+            let rx_codec = Arc::clone(&self.codec);
             let socket = self.rtp_socket.clone();
             let running = self.running.clone();
             let on_hold = self.on_hold.clone();
@@ -590,6 +619,9 @@ impl MobileMediaSession {
                     .unwrap();
 
                 rt.block_on(async move {
+                    let mut payload_type = codec.payload_type();
+                    let mut sample_rate = sample_rate;
+                    let mut frame_samples = frame_samples;
                     let mut decoder = match rtp_engine::codec::create_decoder(codec_type) {
                         Ok(d) => d,
                         Err(e) => {
@@ -603,7 +635,13 @@ impl MobileMediaSession {
 
                     while running.load(Ordering::Relaxed) {
                         // Nothing heard for a while on a live call: recovering.
-                        silence.tick(on_hold.load(Ordering::Relaxed), std::time::Instant::now());
+                        if confirmed.load(Ordering::Acquire) {
+                            silence
+                                .tick(on_hold.load(Ordering::Relaxed), std::time::Instant::now());
+                        } else {
+                            // A silent provisional leg is not a broken connected call.
+                            silence.heard(std::time::Instant::now());
+                        }
 
                         // The socket may have been replaced by a rebind; a
                         // receive on the old one ends within 100 ms.
@@ -620,8 +658,29 @@ impl MobileMediaSession {
                             Err(_) => continue, // timeout
                         };
 
-                        if len < 12 {
+                        if len < 12
+                            || rx_paused.load(Ordering::Acquire)
+                            || !running.load(Ordering::Acquire)
+                        {
                             continue;
+                        }
+                        let current = rx_generation.load(Ordering::Acquire);
+                        if current != generation {
+                            let selected = *locked(&rx_codec);
+                            let Ok(next) =
+                                rtp_engine::codec::create_decoder(selected.to_rtp_codec())
+                            else {
+                                continue;
+                            };
+                            decoder = next;
+                            payload_type = selected.payload_type();
+                            sample_rate = selected.clock_rate();
+                            frame_samples = sample_rate / 50;
+                            generation = current;
+                            *locked(&rx_quality) = crate::quality::RxQuality::new(
+                                sample_rate,
+                                std::time::Instant::now(),
+                            );
                         }
 
                         // Symmetric RTP: learn the remote address from the
@@ -706,7 +765,7 @@ impl MobileMediaSession {
                             !is_event,
                             std::time::Instant::now(),
                         );
-                        if is_event {
+                        if is_event || header.payload_type != payload_type {
                             continue;
                         }
 
@@ -724,7 +783,11 @@ impl MobileMediaSession {
                         let mut pcm = Vec::with_capacity(frame_samples as usize);
                         decoder.decode(payload, &mut pcm);
 
-                        if !pcm.is_empty() {
+                        if !pcm.is_empty()
+                            && !rx_paused.load(Ordering::Acquire)
+                            && rx_generation.load(Ordering::Acquire) == generation
+                            && running.load(Ordering::Acquire)
+                        {
                             // Calculate RMS audio level
                             let sum: f64 = pcm.iter().map(|&s| (s as f64) * (s as f64)).sum();
                             let rms = (sum / pcm.len() as f64).sqrt();
@@ -788,6 +851,9 @@ impl MobileMediaSession {
             });
         }
 
+        if receive_only || self.tx_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         *locked(&self.bridge) = Some(Arc::clone(&bridge));
 
         // ── TX thread: platform capture → encode → send RTP ──
@@ -1302,22 +1368,48 @@ impl MobileMediaSession {
     /// [`MobileError::MediaError`] if the peer's key material is unusable.
     pub fn apply_remote_sdp(&self, remote_sdp: &str) -> Result<(), MobileError> {
         self.set_dtmf_pt_from_sdp(remote_sdp);
-        let Some(remote_key) = rtp_engine::srtp::parse_sdp_crypto(remote_sdp) else {
-            log::warn!("SRTP: the answer has no crypto line; media is plain RTP, NOT encrypted");
+        let Some(remote_key) = audio_crypto(remote_sdp) else {
+            if matches!(audio_profile(remote_sdp), Some("RTP/SAVP" | "RTP/SAVPF")) {
+                return Err(MobileError::MediaError);
+            }
+            self.srtp_slots().disable();
             return Ok(());
         };
-        let local_key = self
-            .offered_srtp_key
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some(local_key) = local_key else {
-            // They sent crypto we never asked for; without our own key there
-            // is nothing to protect the outbound direction with.
-            log::warn!("Peer sent a crypto line for an offer that had none; ignoring");
-            return Ok(());
-        };
+        let local_key = locked(&self.offered_srtp_key)
+            .clone()
+            .ok_or(MobileError::MediaError)?;
         self.set_srtp_keys(&local_key, &remote_key)
+    }
+
+    /// Select an early or final media peer on the original socket. A matching
+    /// answer keeps its decoder and SRTP replay window. A fork that selects a
+    /// different peer, key or codec invalidates the old decoder before playout.
+    pub(crate) fn select_peer(&self, sdp: &str) -> Result<(), MobileError> {
+        let (addr, codec) = parse_sdp_remote(sdp).ok_or(MobileError::MediaError)?;
+        if addr.port() == 0
+            || addr.ip().is_unspecified()
+            || addr.ip().is_multicast()
+            || !matches!(
+                audio_profile(sdp),
+                Some("RTP/AVP" | "RTP/SAVP" | "RTP/AVPF" | "RTP/SAVPF")
+            )
+        {
+            return Err(MobileError::MediaError);
+        }
+        let changed = *locked(&self.remote_addr) != addr
+            || self.codec() != codec
+            || *locked(&self.srtp_slots().remote_key) != audio_crypto(sdp);
+        if changed {
+            self.rx_paused.store(true, Ordering::Release);
+        }
+        self.apply_remote_sdp(sdp)?;
+        if changed {
+            self.update_remote(addr);
+            self.set_codec(codec);
+            self.rx_generation.fetch_add(1, Ordering::Release);
+        }
+        self.rx_paused.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Install SDES-SRTP key material agreed in SDP.
@@ -2318,7 +2410,7 @@ pub(crate) fn offered_crypto(sdp: &str) -> Option<OfferedCrypto> {
     if audio_profile(sdp) != Some("RTP/SAVP") {
         return None;
     }
-    sdp.lines().map(str::trim).find_map(|line| {
+    audio_lines(sdp).find_map(|line| {
         let rest = line.strip_prefix("a=crypto:")?;
         let mut parts = rest.split_whitespace();
         let tag = parts.next()?;
@@ -2366,40 +2458,48 @@ pub fn plain_rtp_offer(sdp: &str) -> Option<String> {
     Some(out)
 }
 
-/// Parse the remote RTP address and preferred codec from an SDP.
-fn parse_sdp_remote(sdp: &str) -> Option<(SocketAddr, AudioCodec)> {
-    let mut remote_ip = None;
-    let mut remote_port = None;
-    let mut first_codec = None;
+/// Isolate the selected audio section. In particular a video c=, crypto or
+/// telephone-event payload number cannot change the destination of the mic.
+fn audio_lines(sdp: &str) -> impl Iterator<Item = &str> {
+    let mut started = false;
+    sdp.lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("m=audio "))
+        .take_while(move |line| {
+            let keep = !started || !line.starts_with("m=");
+            started = true;
+            keep
+        })
+}
 
-    for line in sdp.lines() {
-        let line = line.trim();
-        if let Some(ip) = line.strip_prefix("c=IN IP4 ") {
-            remote_ip = Some(ip.trim().to_string());
-        } else if line.starts_with("m=audio ") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 {
-                remote_port = parts[1].parse::<u16>().ok();
-                if let Some(pt_str) = parts.get(3) {
-                    first_codec = match *pt_str {
-                        "0" => Some(AudioCodec::Pcmu),
-                        "8" => Some(AudioCodec::Pcma),
-                        "18" => Some(AudioCodec::G729),
-                        "111" => Some(AudioCodec::Opus),
-                        _ => None,
-                    };
-                }
-            }
-        }
-    }
+fn audio_crypto(sdp: &str) -> Option<String> {
+    audio_lines(sdp).find_map(rtp_engine::srtp::parse_sdp_crypto)
+}
 
-    match (remote_ip, remote_port, first_codec) {
-        (Some(ip), Some(port), Some(codec)) => {
-            let addr: SocketAddr = format!("{}:{}", ip, port).parse().ok()?;
-            Some((addr, codec))
-        }
+pub(crate) fn parse_sdp_remote(sdp: &str) -> Option<(SocketAddr, AudioCodec)> {
+    let address = |line: &str| {
+        line.strip_prefix("c=IN IP4 ")?
+            .trim()
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+    };
+    let mut lines = audio_lines(sdp);
+    let mut media = lines.next()?.split_whitespace();
+    let port = media.nth(1)?.parse().ok()?;
+    let codec = media.skip(1).find_map(|pt| match pt {
+        "0" => Some(AudioCodec::Pcmu),
+        "8" => Some(AudioCodec::Pcma),
+        "18" => Some(AudioCodec::G729),
+        "111" => Some(AudioCodec::Opus),
         _ => None,
-    }
+    })?;
+    let ip = address(lines.find(|line| line.starts_with("c=")).or_else(|| {
+        sdp.lines()
+            .map(str::trim)
+            .take_while(|line| !line.starts_with("m="))
+            .find(|line| line.starts_with("c="))
+    })?)?;
+    Some((SocketAddr::from((ip, port)), codec))
 }
 
 /// The `telephone-event` payload types (type, clock rate) of an SDP's first
@@ -2559,11 +2659,6 @@ impl DtmfSender {
         }
         log::info!("DTMF sent: {}", digit);
     }
-}
-
-/// Public wrapper for parse_sdp_remote.
-pub fn parse_sdp_remote_pub(sdp: &str) -> Option<(SocketAddr, AudioCodec)> {
-    parse_sdp_remote(sdp)
 }
 
 /// Negotiate codec — pick the first from our preferences that appears in the offer.
@@ -5095,9 +5190,14 @@ mod handover_tests {
         let mut dec = rtp_engine::codec::create_decoder(rtp_engine::CodecType::Pcmu).unwrap();
         let mut buf = [0_u8; 2048];
         let mut sent = 0;
-        while let Ok(Ok((len, _))) =
-            tokio::time::timeout(Duration::from_millis(30), peer.recv_from(&mut buf)).await
-        {
+        // The sender stays live at 20 ms. A 30 ms gap may never arrive.
+        // Sample at most the 65 frames due during the 1.3 s above.
+        while sent < 65 {
+            let Ok(Ok((len, _))) =
+                tokio::time::timeout(Duration::from_millis(30), peer.recv_from(&mut buf)).await
+            else {
+                break;
+            };
             let mut pcm = Vec::new();
             dec.decode(&buf[12..len], &mut pcm);
             assert!(ulaw_silent(&pcm), "the beep went out on the wire");

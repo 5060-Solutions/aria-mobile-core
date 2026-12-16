@@ -54,12 +54,9 @@ aria-ai-core = { path = "../aria-ai-core", optional = true, default-features = f
 ] }
 
 # RTP media engine (no device feature on mobile — we use platform audio).
-# Pinned, because Cargo.lock is not committed: 82b59d7 is rtp-engine's
-# December dependency update (rust-version 1.89). Opus comes through
-# opusic-c / opusic-sys (reference libopus 1.6.1 from source, CMake >= 3.16,
-# pre-generated bindings). Only one libopus may be linked into the app, so
-# nothing else in the mobile stack may pull audiopus.
-rtp-engine = { git = "https://github.com/5060-Solutions/rtp-engine.git", rev = "82b59d73117587b9eddcf6169f750ce558934b16", default-features = false, features = ["g711", "opus", "srtp"] }
+# Keep one libopus in the application. opusic-c builds the reference codec
+# from source with CMake. Enable camera-independent video RTP on both OSes.
+rtp-engine = { version = "=0.2.0", default-features = false, features = ["g711", "opus", "srtp", "video"] }
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }

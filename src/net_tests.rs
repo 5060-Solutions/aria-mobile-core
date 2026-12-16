@@ -1199,7 +1199,11 @@ fn a_network_switch_keeps_srtp_with_the_same_key() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|c| c.call_id == call_id && c.state != CallState::Ringing)
+        .filter(|c| c.call_id == call_id
+            && !matches!(
+                c.state,
+                CallState::Dialing | CallState::EarlyMedia | CallState::Ringing
+            ))
         .all(|c| c.encrypted));
     assert!(engine.call_is_encrypted(call_id.clone()));
     engine.hangup(call_id).unwrap();
