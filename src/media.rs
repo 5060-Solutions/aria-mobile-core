@@ -21,11 +21,11 @@ use crate::types::*;
 /// Implemented by the Android (Oboe/AudioTrack) or iOS (AudioUnit) layer.
 pub trait PlatformAudioBridge: Send + Sync + 'static {
     /// Called when decoded PCM audio is ready for playback (speaker).
-    /// Samples are mono i16 at 8000 Hz (or 48000 for Opus).
+    /// Samples are mono i16 at 8 kHz, 16 kHz (G.722) or 48 kHz (Opus).
     fn on_playback_audio(&self, samples: Vec<i16>, sample_rate: u32);
 
     /// Called periodically to request microphone audio for sending.
-    /// Should return mono i16 PCM at 8000 Hz, 20ms worth (160 samples).
+    /// Return 20 ms of mono i16 PCM at the requested sample rate.
     /// Return empty vec if no audio available.
     fn on_capture_audio(&self, sample_rate: u32, frame_size: u32) -> Vec<i16>;
 }
@@ -66,6 +66,8 @@ pub struct MobileMediaSession {
     /// What the call is on. Set at offer time from the first preference,
     /// then from the answer: the far end may pick another codec of the offer.
     codec: Arc<Mutex<AudioCodec>>,
+    /// Populated for a local offer, including provisional answers.
+    offered_codecs: Vec<AudioCodec>,
     // One RX loop survives provisional and final responses. TX only starts
     // when the final response has won the race with a hangup.
     rx_started: AtomicBool,
@@ -450,6 +452,7 @@ impl MobileMediaSession {
             remote_addr: Arc::new(Mutex::new(remote_addr)),
             local_port: Arc::new(AtomicU16::new(local_port)),
             codec: Arc::new(Mutex::new(codec)),
+            offered_codecs: Vec::new(),
             rx_started: AtomicBool::new(false),
             tx_started: Arc::new(AtomicBool::new(false)),
             rx_paused: Arc::new(AtomicBool::new(false)),
@@ -590,17 +593,15 @@ impl MobileMediaSession {
         }
         let codec = self.codec();
         let codec_type = codec.to_rtp_codec();
-        let sample_rate = codec.clock_rate();
+        let sample_rate = codec.pcm_rate();
         self.rx_paused.store(false, Ordering::Release);
-        let frame_samples: u32 = match codec {
-            AudioCodec::Opus => 960, // 20ms at 48kHz
-            _ => 160,                // 20ms at 8kHz
-        };
+        let frame_samples = sample_rate / 50;
+        let timestamp_step = codec.clock_rate() / 50;
 
         // ── RX thread: receive RTP → decode → platform playback ──
         if !self.rx_started.swap(true, Ordering::AcqRel) {
             *locked(&self.rx_quality) =
-                crate::quality::RxQuality::new(sample_rate, std::time::Instant::now());
+                crate::quality::RxQuality::new(codec.clock_rate(), std::time::Instant::now());
             let confirmed = Arc::clone(&self.tx_started);
             let rx_paused = Arc::clone(&self.rx_paused);
             let rx_generation = Arc::clone(&self.rx_generation);
@@ -686,11 +687,11 @@ impl MobileMediaSession {
                             };
                             decoder = next;
                             payload_type = selected.payload_type();
-                            sample_rate = selected.clock_rate();
+                            sample_rate = selected.pcm_rate();
                             frame_samples = sample_rate / 50;
                             generation = current;
                             *locked(&rx_quality) = crate::quality::RxQuality::new(
-                                sample_rate,
+                                selected.clock_rate(),
                                 std::time::Instant::now(),
                             );
                         }
@@ -1030,7 +1031,7 @@ impl MobileMediaSession {
 
                         // Encode
                         let timestamp = tx_ts.load(Ordering::Relaxed);
-                        tx_ts.store(timestamp.wrapping_add(frame_samples), Ordering::Relaxed);
+                        tx_ts.store(timestamp.wrapping_add(timestamp_step), Ordering::Relaxed);
                         let header = rtp_engine::rtp::RtpHeader::new(pt, 0, timestamp, ssrc);
                         packet.resize(12, 0);
                         if header.write_packet(&[], &mut packet).is_none() {
@@ -1097,8 +1098,8 @@ impl MobileMediaSession {
         first.video.conference(true);
         second.video.conference(true);
         let conference = Arc::new(Conference::new(
-            first.codec().clock_rate(),
-            second.codec().clock_rate(),
+            first.codec().pcm_rate(),
+            second.codec().pcm_rate(),
         ));
         *second
             .conference
@@ -1113,7 +1114,7 @@ impl MobileMediaSession {
 
     /// The codec's sample rate: what the RTP loops decode to and encode from.
     pub fn sample_rate(&self) -> u32 {
-        self.codec().clock_rate()
+        self.codec().pcm_rate()
     }
 
     /// Attach (or with `None`, detach) a call recorder. Audio reaches it from
@@ -1398,7 +1399,8 @@ impl MobileMediaSession {
     /// different peer, key or codec invalidates the old decoder before playout.
     pub(crate) fn select_peer(&self, sdp: &str) -> Result<(), MobileError> {
         let (addr, codec) = parse_sdp_remote(sdp).ok_or(MobileError::MediaError)?;
-        if addr.port() == 0
+        if (!self.offered_codecs.is_empty() && !self.offered_codecs.contains(&codec))
+            || addr.port() == 0
             || addr.ip().is_unspecified()
             || addr.ip().is_multicast()
             || !matches!(
@@ -2488,6 +2490,16 @@ pub(crate) fn audio_crypto(sdp: &str) -> Option<String> {
     audio_lines(sdp).find_map(rtp_engine::srtp::parse_sdp_crypto)
 }
 
+// PT 9 has a static mapping. An explicit rtpmap must agree with it.
+fn valid_g722_mapping(sdp: &str) -> bool {
+    audio_lines(sdp)
+        .filter_map(|line| line.strip_prefix("a=rtpmap:9 "))
+        .all(|mapping| {
+            let mapping = mapping.trim();
+            mapping.eq_ignore_ascii_case("G722/8000") || mapping.eq_ignore_ascii_case("G722/8000/1")
+        })
+}
+
 pub(crate) fn parse_sdp_remote(sdp: &str) -> Option<(SocketAddr, AudioCodec)> {
     let address = |line: &str| {
         line.strip_prefix("c=IN IP4 ")?
@@ -2501,6 +2513,7 @@ pub(crate) fn parse_sdp_remote(sdp: &str) -> Option<(SocketAddr, AudioCodec)> {
     let codec = media.skip(1).find_map(|pt| match pt {
         "0" => Some(AudioCodec::Pcmu),
         "8" => Some(AudioCodec::Pcma),
+        "9" if valid_g722_mapping(sdp) => Some(AudioCodec::G722),
         "18" => Some(AudioCodec::G729),
         "111" => Some(AudioCodec::Opus),
         _ => None,
@@ -2674,25 +2687,21 @@ impl DtmfSender {
 }
 
 /// Negotiate codec — pick the first from our preferences that appears in the offer.
-fn negotiate_codec(offer_sdp: &str, our_prefs: &[AudioCodec]) -> AudioCodec {
-    let offered: Vec<u8> = offer_sdp
-        .lines()
-        .find(|l| l.trim().starts_with("m=audio"))
-        .map(|l| {
-            l.split_whitespace()
-                .skip(3)
-                .filter_map(|pt| pt.parse().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for pref in our_prefs {
-        if offered.contains(&pref.payload_type()) {
-            return *pref;
-        }
-    }
-
-    AudioCodec::Pcmu
+fn negotiate_codec(offer_sdp: &str, our_prefs: &[AudioCodec]) -> Option<AudioCodec> {
+    let media = audio_lines(offer_sdp).next()?;
+    let offered = media
+        .split_whitespace()
+        .skip(3)
+        .filter_map(|pt| pt.parse::<u8>().ok());
+    let prefs = if our_prefs.is_empty() {
+        &[AudioCodec::Opus, AudioCodec::Pcmu, AudioCodec::Pcma][..]
+    } else {
+        our_prefs
+    };
+    prefs.iter().copied().find(|codec| {
+        offered.clone().any(|pt| pt == codec.payload_type())
+            && (*codec != AudioCodec::G722 || valid_g722_mapping(offer_sdp))
+    })
 }
 
 /// Create a media session as the answerer (incoming call), advertising
@@ -2710,7 +2719,7 @@ pub async fn create_answer_session(
 ) -> Result<(MobileMediaSession, String), MobileError> {
     let (remote_addr, _offer_codec) = parse_sdp_remote(offer_sdp).ok_or(MobileError::MediaError)?;
 
-    let chosen = negotiate_codec(offer_sdp, preferred_codecs);
+    let chosen = negotiate_codec(offer_sdp, preferred_codecs).ok_or(MobileError::MediaError)?;
 
     let session = MobileMediaSession::new(remote_addr, chosen).await?;
     session.set_dtmf_pt_from_sdp(offer_sdp);
@@ -2786,7 +2795,7 @@ pub async fn create_offer_session_at(
         .copied()
         .unwrap_or(AudioCodec::Pcmu);
 
-    let session = MobileMediaSession::new(placeholder, codec).await?;
+    let mut session = MobileMediaSession::new(placeholder, codec).await?;
 
     // Discover public IP using the ACTUAL RTP socket so the NAT mapping matches.
     // If we use a different socket, the NAT mapping won't match and RTP won't flow.
@@ -2800,6 +2809,8 @@ pub async fn create_offer_session_at(
     } else {
         preferred_codecs.to_vec()
     };
+
+    session.offered_codecs.clone_from(&codecs);
 
     // Offer SDES-SRTP. The key is generated per call and kept on the session
     // so the answer's crypto line can be paired with it once it arrives.
@@ -5311,3 +5322,6 @@ mod handover_tests {
         assert_eq!(ip, "127.0.0.1");
     }
 }
+
+#[cfg(test)]
+mod g722_tests;

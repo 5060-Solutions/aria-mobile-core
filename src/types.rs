@@ -273,6 +273,7 @@ pub enum AudioCodec {
     Pcma,
     Opus,
     G729,
+    G722,
 }
 
 impl AudioCodec {
@@ -282,32 +283,26 @@ impl AudioCodec {
             AudioCodec::Pcma => rtp_engine::CodecType::Pcma,
             AudioCodec::Opus => rtp_engine::CodecType::Opus,
             AudioCodec::G729 => rtp_engine::CodecType::G729,
+            AudioCodec::G722 => rtp_engine::CodecType::G722,
         }
     }
 
     pub fn payload_type(self) -> u8 {
-        match self {
-            AudioCodec::Pcmu => 0,
-            AudioCodec::Pcma => 8,
-            AudioCodec::Opus => 111,
-            AudioCodec::G729 => 18,
-        }
+        self.to_rtp_codec().payload_type()
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            AudioCodec::Pcmu => "PCMU",
-            AudioCodec::Pcma => "PCMA",
-            AudioCodec::Opus => "opus",
-            AudioCodec::G729 => "G729",
-        }
+        self.to_rtp_codec().name()
     }
 
+    /// Timestamp, jitter and SDP clock. G.722 uses 8 kHz on the wire.
     pub fn clock_rate(self) -> u32 {
-        match self {
-            AudioCodec::Pcmu | AudioCodec::Pcma | AudioCodec::G729 => 8000,
-            AudioCodec::Opus => 48000,
-        }
+        self.to_rtp_codec().clock_rate()
+    }
+
+    /// Samples handed to audio devices, recordings and the mixer.
+    pub fn pcm_rate(self) -> u32 {
+        self.to_rtp_codec().pcm_rate()
     }
 }
 

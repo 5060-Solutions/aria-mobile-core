@@ -261,12 +261,14 @@ impl RxQuality {
 /// Every codec gets G.113's "random loss, no PLC" robustness (`Bpl` 4.3),
 /// because this media path never tells a decoder a frame is missing: the gap
 /// is simply not played, whatever concealment the codec could have done.
-/// G.729's `Ie` is G.113's 11. Opus has no G.113 entry; it is given G.711's
-/// quality, an assumption rather than a published figure.
+/// G.729's `Ie` is G.113's 11. This estimate uses G.711's impairment
+/// value for both Opus and G.722.
 fn codec_impairment(codec: AudioCodec) -> (f64, f64) {
     const NO_PLC_BPL: f64 = 4.3;
     match codec {
-        AudioCodec::Pcmu | AudioCodec::Pcma | AudioCodec::Opus => (0.0, NO_PLC_BPL),
+        AudioCodec::Pcmu | AudioCodec::Pcma | AudioCodec::Opus | AudioCodec::G722 => {
+            (0.0, NO_PLC_BPL)
+        }
         AudioCodec::G729 => (11.0, NO_PLC_BPL),
     }
 }
