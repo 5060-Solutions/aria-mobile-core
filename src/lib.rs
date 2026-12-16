@@ -825,7 +825,7 @@ fn new_outgoing_call_id() -> String {
     format!("outgoing-{}", uuid::Uuid::new_v4().as_simple())
 }
 
-/// An outgoing call that has been reported `Ringing` and not answered yet.
+/// An outgoing call that has been reported `Dialing` and not answered yet.
 struct PendingOutgoing {
     info: CallInfo,
     /// Creation order, carried over to the call once it is answered.
@@ -1660,7 +1660,7 @@ impl AriaMobileEngine {
     // ── Outgoing Calls ──────────────────────────────────────────────
 
     /// Make an outgoing call with a call_id the core picks. The id is first
-    /// learned from the `Ringing` event; `make_call_with_id` lets the app
+    /// learned from the `Dialing` event; `make_call_with_id` lets the app
     /// know it before dialing.
     pub fn make_call(
         &self,
@@ -1745,7 +1745,7 @@ impl AriaMobileEngine {
         })
     }
 
-    /// Reserve `call_id` for a new outgoing call and report it `Ringing`.
+    /// Reserve `call_id` for a new outgoing call and report it `Dialing`.
     ///
     /// Refuses an id that is malformed, in use or used recently
     /// (`InvalidState`), and one that was hung up before the call was made
@@ -1826,7 +1826,7 @@ impl AriaMobileEngine {
             call_id: call_id.to_string(),
             remote_uri: uri.to_string(),
             remote_name: None,
-            state: CallState::Ringing,
+            state: CallState::Dialing,
             direction: CallDirection::Outbound,
             muted: false,
             on_hold: false,
@@ -1877,7 +1877,7 @@ impl AriaMobileEngine {
     /// Place an outgoing call through the gateway and follow it to
     /// `Connected`, a failure, or a hangup while it rings.
     ///
-    /// The call is reserved and reported `Ringing` before anything else,
+    /// The call is reserved and reported `Dialing` before anything else,
     /// and stays in `pending_outgoing` until it is answered, so `hangup` can
     /// find it at any point. Whichever of this method and `hangup` removes it
     /// from there owns its next transition. `offer` opens the media session
@@ -1894,6 +1894,84 @@ impl AriaMobileEngine {
     ) -> Result<CallInfo, MobileError> {
         self.place_call(call_id, uri, credentials, None, offer)
             .await
+    }
+
+    /// Publish only a change the app can act on. An unusable provisional
+    /// SDP is not evidence of ringing and cannot enable the microphone.
+    fn report_progress(
+        &self,
+        call_id: &str,
+        session: Option<&media::MobileMediaSession>,
+        progress: gateway_client::CallProgress,
+    ) {
+        use gateway_client::CallProgress;
+        // Match the order used by hangup and the pending-to-active transition.
+        let calls = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = self
+            .pending_outgoing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let speaker_busy = calls.values().any(|active| !active.info.on_hold)
+            || pending
+                .ringing
+                .values()
+                .any(|p| p.info.call_id != call_id && p.info.state == CallState::EarlyMedia);
+        let Some(call) = pending.ringing.get_mut(call_id) else {
+            return;
+        };
+        let previous = (
+            call.info.state,
+            call.info.codec.clone(),
+            call.info.encrypted,
+        );
+        let state = match progress {
+            CallProgress::Redial => {
+                if let Some(session) = session {
+                    session.pause_early();
+                    session.set_offered_srtp_key(None);
+                }
+                CallState::Dialing
+            }
+            // A retransmitted or forked, bodyless response must not talk
+            // over an announcement already selected from this INVITE.
+            CallProgress::Ringing if call.info.state == CallState::EarlyMedia => return,
+            CallProgress::Ringing => CallState::Ringing,
+            CallProgress::Early(sdp) => {
+                if let Some(session) = session.filter(|_| !speaker_busy) {
+                    if session.select_peer(&sdp).is_ok() {
+                        let bridge = self
+                            .audio_bridge
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(media::SilentBridge));
+                        session.start_early(bridge);
+                        call.info.codec = Some(session.codec_name());
+                        call.info.encrypted = session.srtp_active();
+                        CallState::EarlyMedia
+                    } else {
+                        session.pause_early();
+                        CallState::Dialing
+                    }
+                } else {
+                    if let Some(session) = session {
+                        session.pause_early();
+                    }
+                    CallState::Dialing
+                }
+            }
+        };
+        call.info.state = state;
+        if state != CallState::EarlyMedia {
+            call.info.codec = None;
+            call.info.encrypted = false;
+        }
+        if previous != (state, call.info.codec.clone(), call.info.encrypted) {
+            call.events.emit(&self.events, call.info.clone());
+        }
     }
 
     /// [`Self::dial`], pulling the call `pull` to this device when given
@@ -1935,7 +2013,7 @@ impl AriaMobileEngine {
         let (media, sdp_offer) = match offer {
             Ok(offer) => offer,
             Err(e) => {
-                // `Ringing` has been reported, so close the call, unless a
+                // `Dialing` has been reported, so close the call, unless a
                 // hangup already has.
                 return match self.take_ringing(&call_id) {
                     Some(pending) => {
@@ -1986,15 +2064,17 @@ impl AriaMobileEngine {
         let registrar = Arc::clone(&self.registrar);
         let destination = uri.clone();
         let pulling = pull.is_some();
+        let (updates, mut progress) = tokio::sync::mpsc::channel(4);
         let mut request = tokio::spawn(async move {
             let place = |sdp_offer: String| {
                 let (gateway, token, destination, credentials) =
                     (&gateway, &token, &destination, &credentials);
                 let (client_ref, attempt, pin) = (&client_ref, &attempt, pin.as_ref());
                 let pull = pull.as_deref();
+                let updates = &updates;
                 async move {
                     gateway
-                        .make_call_detailed(
+                        .make_call_with_progress(
                             token,
                             destination,
                             &sdp_offer,
@@ -2005,6 +2085,7 @@ impl AriaMobileEngine {
                                 pin,
                                 pull,
                             },
+                            updates,
                         )
                         .await
                 }
@@ -2040,6 +2121,7 @@ impl AriaMobileEngine {
                          The call will NOT be encrypted"
                     );
                     downgraded = true;
+                    let _ = updates.send(gateway_client::CallProgress::Redial).await;
                     result = place(plain).await;
                 }
             }
@@ -2049,8 +2131,9 @@ impl AriaMobileEngine {
                 .map_err(gateway_client::MakeCallFailure::into_error)
         });
 
-        let answer = tokio::select! {
-            joined = &mut request => joined.unwrap_or_else(|_| Err(MobileError::CallFailed("call request aborted".into()))),
+        let answer = loop {
+            tokio::select! {
+            biased;
             _ = &mut cancel_rx => {
                 // `hangup` took the call while it was ringing and has
                 // reported `Ended`.
@@ -2062,6 +2145,9 @@ impl AriaMobileEngine {
                 self.hang_up_if_answered(call_id.clone(), answered, outcome_rx);
                 return Err(MobileError::Cancelled);
             }
+            Some(update) = progress.recv() => self.report_progress(&call_id, media.as_ref(), update),
+            joined = &mut request => break joined.unwrap_or_else(|_| Err(MobileError::CallFailed("call request aborted".into()))),
+            }
         };
 
         let (call_token, sdp_answer, route, downgraded) = match answer {
@@ -2070,7 +2156,7 @@ impl AriaMobileEngine {
                 if let Some(media) = &media {
                     media.stop();
                 }
-                // `Ringing` has been reported, so the failure must close the
+                // `Dialing` has been reported, so the failure must close the
                 // call with `Ended`, unless a hangup already has.
                 return match self.take_ringing(&call_id) {
                     Some(pending) => {
@@ -2085,25 +2171,39 @@ impl AriaMobileEngine {
         };
 
         if let Some(media_session) = &media {
-            // Parse the SDP answer to get the remote RTP address
-            if let Some((remote_addr, answered_codec)) = media::parse_sdp_remote_pub(&sdp_answer) {
-                media_session.update_remote(remote_addr);
-                // The answer's codec is the one the far end will send and
-                // expect, whatever our first preference was.
-                media_session.set_codec(answered_codec);
-            }
-
-            // Enable SRTP if the far end accepted our crypto line. Applied
-            // before the RTP threads start, so no frame is ever sent in the
-            // clear on a call that negotiated encryption.
             if downgraded {
-                // Our key was never sent with the offer that was answered.
                 media_session.set_offered_srtp_key(None);
             }
-            if let Err(e) = media_session.apply_remote_sdp(&sdp_answer) {
-                log::warn!(
-                    "SRTP negotiation failed ({e:?}); {call_id} continues in plain RTP, NOT encrypted"
+            // A malformed final response must never start the microphone
+            // toward the provisional peer or silently turn SRTP into RTP.
+            if let Err(error) = media_session.select_peer(&sdp_answer) {
+                media_session.stop();
+                if let Some(pending) = self.take_ringing(&call_id) {
+                    pending
+                        .events
+                        .emit_ended(&self.events, &pending.info, EndReason::Failed);
+                    let gateway = Arc::clone(&self.gateway);
+                    let auth = Arc::clone(&self.auth);
+                    let handler = Arc::clone(&self.events);
+                    runtime().spawn(async move {
+                        hang_up_at_gateway(
+                            &gateway,
+                            &auth,
+                            &handler,
+                            &route,
+                            &call_id,
+                            &call_token,
+                        )
+                        .await;
+                    });
+                    return Err(error);
+                }
+                self.hang_up_if_answered(
+                    call_id,
+                    async move { Some((call_token, route)) },
+                    outcome_rx,
                 );
+                return Err(MobileError::Cancelled);
             }
         }
 
@@ -3251,20 +3351,30 @@ impl AriaMobileEngine {
         removed
     }
 
+    /// Whether this call's audio is encrypted, including early media.
+    #[must_use]
+    pub fn call_is_encrypted(&self, call_id: String) -> bool {
+        let calls = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = calls.get(&call_id) {
+            return active
+                .media
+                .as_ref()
+                .is_some_and(media::MobileMediaSession::srtp_active);
+        }
+        self.pending_outgoing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ringing
+            .get(&call_id)
+            .is_some_and(|call| call.info.encrypted)
+    }
+
     // ── On-device AI ────────────────────────────────────────────────
 
     /// Was this binary built with transcription support?
-    /// Whether this call's media is encrypted, as negotiated.
-    #[must_use]
-    pub fn call_is_encrypted(&self, call_id: String) -> bool {
-        self.calls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&call_id)
-            .and_then(|c| c.media.as_ref())
-            .is_some_and(|m| m.srtp_active())
-    }
-
     pub fn ai_available(&self) -> bool {
         cfg!(feature = "ai")
     }
@@ -3855,6 +3965,7 @@ pub(crate) mod mock_gateway {
         pub method: String,
         pub path: String,
         pub authorization: Option<String>,
+        pub accept: Option<String>,
         pub body: String,
         /// The status the mock answered with.
         pub status: u16,
@@ -3869,6 +3980,13 @@ pub(crate) mod mock_gateway {
         /// Serve until the test process exits, answering each request with
         /// `respond(&request) -> (status, json body)`.
         pub fn start(respond: impl Fn(&Request) -> (u16, String) + Send + Sync + 'static) -> Self {
+            Self::start_with_stream(None, respond)
+        }
+
+        pub fn start_with_stream(
+            streams: Option<std::sync::mpsc::Sender<std::net::TcpStream>>,
+            respond: impl Fn(&Request) -> (u16, String) + Send + Sync + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -3881,11 +3999,20 @@ pub(crate) mod mock_gateway {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
                     let respond = Arc::clone(&respond);
+                    let streams = streams.clone();
                     let seen = Arc::clone(&seen);
                     std::thread::spawn(move || {
                         let Some(mut req) = read_request(&mut stream) else {
                             return;
                         };
+                        if req.method == "POST" && req.path == "/v1/calls" {
+                            if let Some(streams) = streams {
+                                req.status = 200;
+                                seen.lock().unwrap().push(req);
+                                let _ = streams.send(stream);
+                                return;
+                            }
+                        }
                         let (status, body) = respond(&req);
                         req.status = status;
                         seen.lock().unwrap().push(req);
@@ -3921,6 +4048,7 @@ pub(crate) mod mock_gateway {
 
         let mut content_length = 0usize;
         let mut authorization = None;
+        let mut accept = None;
         loop {
             let mut header = String::new();
             reader.read_line(&mut header).ok()?;
@@ -3933,6 +4061,7 @@ pub(crate) mod mock_gateway {
             match name.to_ascii_lowercase().as_str() {
                 "content-length" => content_length = value.parse().ok()?,
                 "authorization" => authorization = Some(value.to_string()),
+                "accept" => accept = Some(value.to_string()),
                 _ => {}
             }
         }
@@ -3943,6 +4072,7 @@ pub(crate) mod mock_gateway {
             method,
             path,
             authorization,
+            accept,
             body: String::from_utf8_lossy(&body).into_owned(),
             status: 0,
         })
@@ -5810,12 +5940,12 @@ mod tests {
             encrypted: false,
             cancel_reason: None,
         };
-        assert!(events.emit(&engine.events, info(CallState::Ringing)));
+        assert!(events.emit(&engine.events, info(CallState::Dialing)));
         assert!(events.emit(&engine.events, info(CallState::Ended)));
         assert!(!events.emit(&engine.events, info(CallState::Connected)));
         assert!(!events.emit(&engine.events, info(CallState::Ended)));
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
-        assert_eq!(states, [CallState::Ringing, CallState::Ended]);
+        assert_eq!(states, [CallState::Dialing, CallState::Ended]);
     }
 
     /// An event raised from inside a callback for the same call is delivered
@@ -5941,7 +6071,7 @@ mod tests {
         let result = dial_in_background(&engine);
 
         let ringing = recorder.wait_for(1);
-        assert_eq!(ringing[0].state, CallState::Ringing);
+        assert_eq!(ringing[0].state, CallState::Dialing);
         let call_id = ringing[0].call_id.clone();
         assert!(call_id.starts_with("outgoing-"));
 
@@ -5951,7 +6081,7 @@ mod tests {
         let result = result.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(result, Err(MobileError::Cancelled)), "{result:?}");
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
-        assert_eq!(states, [CallState::Ringing, CallState::Ended]);
+        assert_eq!(states, [CallState::Dialing, CallState::Ended]);
         assert!(recorder.states().iter().all(|i| i.call_id == call_id));
         assert_eq!(count(&gw, "/v1/calls/ct-1/hangup"), 0);
         // The 404 is retried while POST /v1/calls is in flight.
@@ -6032,7 +6162,7 @@ mod tests {
         let result = result.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(result, Err(MobileError::Cancelled)), "{result:?}");
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
-        assert_eq!(states, [CallState::Ringing, CallState::Ended]);
+        assert_eq!(states, [CallState::Dialing, CallState::Ended]);
         assert_eq!(recorder.states()[1].end_reason, Some(EndReason::Cancelled));
 
         // The call was placed and cancelled by the uuid part of its call_id.
@@ -6107,7 +6237,7 @@ mod tests {
         assert!(cancels.len() >= 2, "{cancels:?}");
         assert_eq!(count(&gw, "/v1/calls/ct-e/hangup"), 0);
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
-        assert_eq!(states, [CallState::Ringing, CallState::Ended]);
+        assert_eq!(states, [CallState::Dialing, CallState::Ended]);
     }
 
     /// A cancel that keeps getting 404 stops once POST /v1/calls returns.
@@ -6200,7 +6330,7 @@ mod tests {
             Err(MobileError::Cancelled)
         ));
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
-        assert_eq!(states, [CallState::Ringing, CallState::Ended]);
+        assert_eq!(states, [CallState::Dialing, CallState::Ended]);
 
         gate.open();
         assert!(eventually(|| count(&gw, "/v1/calls/ct-r/hangup") == 1));
@@ -6219,7 +6349,7 @@ mod tests {
             fn on_call_state_changed(&self, info: CallInfo) {
                 self.recorder.on_call_state_changed(info.clone());
                 let engine = self.engine.lock().unwrap().clone();
-                if let (CallState::Ringing, Some(engine)) = (info.state, engine) {
+                if let (CallState::Dialing, Some(engine)) = (info.state, engine) {
                     engine.hangup(info.call_id).unwrap();
                 }
             }
@@ -6238,7 +6368,7 @@ mod tests {
             recorder: recorder.clone(),
         }));
 
-        // `Ringing` is delivered on the dispatch thread, so the hangup races
+        // `Dialing` is delivered on the dispatch thread, so the hangup races
         // the dial; either way the call ends exactly once.
         let result = dial(&engine);
         assert!(
@@ -6251,7 +6381,7 @@ mod tests {
             .is_some_and(|i| i.state == CallState::Ended)));
         std::thread::sleep(Duration::from_millis(100));
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
-        assert_eq!(states.first(), Some(&CallState::Ringing));
+        assert_eq!(states.first(), Some(&CallState::Dialing));
         assert_eq!(
             states.iter().filter(|s| **s == CallState::Ended).count(),
             1,
@@ -6278,7 +6408,7 @@ mod tests {
             let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
             assert_eq!(
                 states,
-                [CallState::Ringing, CallState::Ended],
+                [CallState::Dialing, CallState::Ended],
                 "HTTP {status}"
             );
             let states = recorder.states();
@@ -6306,7 +6436,7 @@ mod tests {
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
         assert_eq!(
             states,
-            [CallState::Ringing, CallState::Connected, CallState::Ended]
+            [CallState::Dialing, CallState::Connected, CallState::Ended]
         );
     }
 
@@ -6366,7 +6496,7 @@ mod tests {
 
             let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
             assert!(recorder.states().iter().all(|i| i.call_id == call_id));
-            assert_eq!(states.first(), Some(&CallState::Ringing), "round {round}");
+            assert_eq!(states.first(), Some(&CallState::Dialing), "round {round}");
             assert_eq!(states.last(), Some(&CallState::Ended), "round {round}");
             assert_eq!(
                 states.iter().filter(|s| **s == CallState::Ended).count(),
@@ -6887,7 +7017,7 @@ mod tests {
             let _ = tx.send(r);
         });
 
-        assert_eq!(recorder.wait_for(1)[0].state, CallState::Ringing);
+        assert_eq!(recorder.wait_for(1)[0].state, CallState::Dialing);
         let started = Instant::now();
         engine.hangup(id).unwrap();
         let r = result.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -6899,7 +7029,7 @@ mod tests {
             started.elapsed()
         );
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
-        assert_eq!(states, [CallState::Ringing, CallState::Ended]);
+        assert_eq!(states, [CallState::Dialing, CallState::Ended]);
         assert!(gw.requests().is_empty());
     }
 
@@ -7002,7 +7132,7 @@ mod tests {
         ));
         assert!(eventually(|| count(&gw, "/v1/calls") == 1));
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
-        assert_eq!(states, [CallState::Ringing, CallState::Ended]);
+        assert_eq!(states, [CallState::Dialing, CallState::Ended]);
         assert_eq!(ended_count(&recorder, &id), 1);
     }
 
@@ -7027,7 +7157,7 @@ mod tests {
         ));
         std::thread::sleep(Duration::from_millis(100));
         let states: Vec<_> = recorder.states().iter().map(|i| i.state).collect();
-        assert_eq!(states, [CallState::Ringing, CallState::Ended]);
+        assert_eq!(states, [CallState::Dialing, CallState::Ended]);
     }
 
     /// Hang up at a random point from before make_call_with_id until after
@@ -7216,7 +7346,7 @@ mod tests {
             holds(&recorder),
             [
                 ("incoming-tok-1".to_string(), CallState::Connected, false),
-                (out.call_id.clone(), CallState::Ringing, false),
+                (out.call_id.clone(), CallState::Dialing, false),
                 ("incoming-tok-1".to_string(), CallState::OnHold, true),
                 (out.call_id.clone(), CallState::Connected, false),
             ]
@@ -7849,6 +7979,7 @@ mod tests {
     #[derive(Default)]
     struct Speaker {
         loud: AtomicU64,
+        captured: AtomicU64,
     }
 
     impl media::PlatformAudioBridge for Speaker {
@@ -7858,6 +7989,7 @@ mod tests {
             }
         }
         fn on_capture_audio(&self, _: u32, frame_size: u32) -> Vec<i16> {
+            self.captured.fetch_add(1, Ordering::SeqCst);
             vec![0; frame_size as usize]
         }
     }
@@ -8231,13 +8363,22 @@ mod tests {
         engine.clear_pending_incoming("tok-m");
     }
 
+    mod progress;
+
     /// `pull_call` places a call to `*11` with `pull` in the request.
     #[test]
     fn pull_call_sends_the_call_to_pull() {
-        let gw = MockGateway::start(|req| match req.path.as_str() {
-            "/v1/calls" => answer("tok-p"),
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = far.local_addr().unwrap().port();
+        let gw = MockGateway::start(move |req| {
+            match req.path.as_str() {
+            "/v1/calls" => (200, serde_json::json!({
+                "call_token": "tok-p",
+                "sdp_answer": format!("v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio {port} RTP/AVP 0\r\n")
+            }).to_string()),
             p if p.ends_with("/status") => (200, r#"{"status":"active"}"#.into()),
             _ => (200, "{}".into()),
+        }
         });
         let (mut engine, recorder) = engine(&gw.base_url);
         engine.stun_probe = stun_answering(None, Duration::ZERO);
@@ -8266,7 +8407,7 @@ mod tests {
                 .iter()
                 .map(|s| s.state)
                 .collect::<Vec<_>>(),
-            [CallState::Ringing, CallState::Connected]
+            [CallState::Dialing, CallState::Connected]
         );
         engine.hangup(id).unwrap();
     }

@@ -143,6 +143,10 @@ pub enum CallState {
     Connected,
     OnHold,
     Ended,
+    /// Outgoing placement. The far endpoint has not reported ringing yet.
+    Dialing,
+    /// Playing provisional audio from the far end. No capture or RTP send.
+    EarlyMedia,
 }
 
 /// Call direction.

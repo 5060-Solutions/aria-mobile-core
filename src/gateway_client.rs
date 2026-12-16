@@ -158,6 +158,117 @@ pub enum HeartbeatOutcome {
     Failed(String),
 }
 
+/// Progress is local to one placement. Never log the provisional SDP.
+pub(crate) enum CallProgress {
+    Ringing,
+    Early(String),
+    Redial,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum CallLine {
+    Progress {
+        sip_status: u16,
+        sdp: Option<String>,
+    },
+    Answered {
+        call_token: String,
+        sdp_answer: String,
+    },
+    Failed {
+        http_status: u16,
+        error: Option<String>,
+        sip_status: Option<u16>,
+    },
+}
+
+/// Read one answered/failed record and at most a bounded amount of progress.
+/// An HTTP read error after delivery cannot justify another INVITE.
+async fn read_call_stream(
+    response: reqwest::Response,
+    pull: bool,
+    progress: &tokio::sync::mpsc::Sender<CallProgress>,
+) -> Result<(String, String), MakeCallFailure> {
+    const MAX_LINE: usize = 128 * 1024;
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    let mut total = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| MobileError::NetworkError)?;
+        if chunk.len() > MAX_RESPONSE_BYTES - total {
+            return Err(MobileError::GatewayError.into());
+        }
+        total += chunk.len();
+        for piece in chunk.split_inclusive(|b| *b == b'\n') {
+            if piece.len() > MAX_LINE - buffer.len() {
+                return Err(MobileError::GatewayError.into());
+            }
+            buffer.extend_from_slice(piece);
+            if !buffer.ends_with(b"\n") {
+                continue;
+            }
+            let line = serde_json::from_slice::<CallLine>(&buffer)
+                .map_err(|_| MobileError::GatewayError)?;
+            buffer.clear();
+            match line {
+                CallLine::Progress {
+                    sip_status: 180 | 183,
+                    sdp,
+                } => {
+                    let update = sdp
+                        .filter(|body| !body.trim().is_empty())
+                        .map_or(CallProgress::Ringing, CallProgress::Early);
+                    // A cancelled placement can still need the terminal answer
+                    // to hang up a crossed 200 OK. Keep reading in that case.
+                    let _ = progress.send(update).await;
+                }
+                CallLine::Progress { .. } => {}
+                CallLine::Answered {
+                    call_token,
+                    sdp_answer,
+                } => {
+                    if call_token.is_empty() {
+                        return Err(MobileError::GatewayError.into());
+                    }
+                    return Ok((call_token, sdp_answer));
+                }
+                CallLine::Failed {
+                    http_status: 409,
+                    error,
+                    ..
+                } => {
+                    return Err(if error.as_deref() == Some("cancelled") {
+                        MobileError::Cancelled
+                    } else {
+                        MobileError::GatewayError
+                    }
+                    .into());
+                }
+                CallLine::Failed {
+                    http_status,
+                    error,
+                    sip_status,
+                } => {
+                    if http_status == 502 {
+                        if (SipErrorBody { error, sip_status }).media_not_acceptable() {
+                            return Err(MakeCallFailure::MediaNotAcceptable);
+                        }
+                        if let Some(reason) = sip_status.filter(|_| pull).and_then(pull_refusal) {
+                            return Err(reason.into());
+                        }
+                    }
+                    return Err(MobileError::CallFailed(format!(
+                        "the call did not connect (HTTP {http_status})"
+                    ))
+                    .into());
+                }
+            }
+        }
+    }
+    Err(MobileError::GatewayError.into())
+}
+
 /// Why `POST /v1/calls` failed.
 #[derive(Debug)]
 pub enum MakeCallFailure {
@@ -1213,6 +1324,7 @@ impl GatewayClient {
     /// [`Self::make_call`], telling a request that was never delivered (no
     /// instance could be connected to) from other failures, so the caller
     /// can move the registration and try again.
+    #[cfg(test)]
     pub async fn make_call_detailed(
         &self,
         token: &str,
@@ -1220,6 +1332,29 @@ impl GatewayClient {
         sdp_offer: &str,
         credentials: &crate::types::SipCredentials,
         placement: Placement<'_>,
+    ) -> Result<(String, String, Route), MakeCallFailure> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        self.make_call_with_progress(
+            token,
+            destination_uri,
+            sdp_offer,
+            credentials,
+            placement,
+            &tx,
+        )
+        .await
+    }
+
+    /// The same call POST also carries 180/183 on gateways with streaming support.
+    pub(crate) async fn make_call_with_progress(
+        &self,
+        token: &str,
+        destination_uri: &str,
+        sdp_offer: &str,
+        credentials: &crate::types::SipCredentials,
+        placement: Placement<'_>,
+        progress: &tokio::sync::mpsc::Sender<CallProgress>,
     ) -> Result<(String, String, Route), MakeCallFailure> {
         let Placement {
             client_ref,
@@ -1260,6 +1395,10 @@ impl GatewayClient {
             match r
                 .client()
                 .post(r.url("/v1/calls"))
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/x-ndjson, application/json",
+                )
                 .timeout(MAKE_CALL_TIMEOUT)
                 .bearer_auth(token)
                 .json(&req)
@@ -1313,6 +1452,16 @@ impl GatewayClient {
                 status,
                 MobileError::CallFailed(format!("the call did not connect (HTTP {status})")),
             )));
+        }
+        if resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/x-ndjson"))
+        {
+            let (call_token, sdp_answer) = read_call_stream(resp, pull.is_some(), progress).await?;
+            return Ok((call_token, sdp_answer, route));
         }
         let body: MakeCallResponse = read_json_capped(resp).await?;
         Ok((body.call_token, body.sdp_answer, route))
