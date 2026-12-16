@@ -8,6 +8,9 @@ namespace aria_mobile {
     /// A fresh `outgoing-<uuid>` call_id for `make_call_with_id`.
     string new_outgoing_call_id();
 
+    /// Compatible video codecs in an incoming offer. No devices or sockets open.
+    sequence<VideoCodec> offered_video_codecs(string sdp);
+
     /// Fetch the preview of a one-click setup link
     /// (`aria://provision?v=1&url=<https://HOST/provision/softphone/TOKEN>`)
     /// with `GET`. Does not use the link up. Show it and ask the user to
@@ -157,6 +160,50 @@ dictionary OriginateMarker {
 dictionary OriginateRefer {
     string id;
     string to;
+};
+
+/// Encoded access units passed between the camera pipeline and RTP.
+enum VideoCodec { "H264", "Vp8" };
+
+/// Transport state. Host applications still need local user consent and
+/// camera permission before enabling transmission.
+dictionary VideoInfo {
+    VideoCodec codec;
+    boolean encrypted;
+    boolean can_send;
+    boolean can_receive;
+    boolean sending;
+    boolean paused;
+    boolean ended;
+    u64 sent_packets;
+    u64 received_packets;
+    u64 dropped_frames;
+};
+
+/// One complete Annex B access unit or raw VP8 picture. The timestamp
+/// wraps at 2^32 ticks of the remote 90 kHz clock.
+dictionary VideoFrame {
+    bytes data;
+    u32 timestamp;
+    boolean keyframe;
+};
+
+/// Bound to one negotiated call. Hangup invalidates retained handles.
+/// Only compressed frames cross the language boundary. All methods return
+/// immediately. Poll on a media worker rather than the UI thread.
+interface VideoSession {
+    VideoInfo info();
+    /// False after hangup or if the peer cannot receive. A hold disables
+    /// sending. The host must stop the camera and explicitly resume.
+    boolean set_sending(boolean enabled);
+    /// Capture time is monotonic microseconds, not wall-clock time.
+    /// False means the frame was dropped or sending is disabled.
+    boolean send_frame(bytes data, u64 capture_time_us);
+    VideoFrame? receive_frame();
+    /// Request a new keyframe from the remote encoder after decoder loss.
+    void request_keyframe();
+    /// True when the local platform encoder should produce a sync frame.
+    boolean take_keyframe_request();
 };
 
 /// Current call state.
@@ -577,6 +624,19 @@ interface AriaMobileEngine {
     /// (`AuthenticationError` on a 401).
     [Throws=MobileError]
     CallInfo make_call_with_id(string call_id, string uri, SipCredentials credentials, sequence<AudioCodec> preferred_codecs);
+
+    /// Offer video for this call only. Pass platform-supported encoders
+    /// and decoders in preference order. The existing methods are audio-only.
+    [Throws=MobileError]
+    CallInfo make_video_call_with_id(string call_id, string uri, SipCredentials credentials, sequence<AudioCodec> preferred_codecs, sequence<VideoCodec> video_codecs);
+
+    /// Answer a video offer after explicit user approval. Unsupported video
+    /// is rejected independently and audio can still connect.
+    [Throws=MobileError]
+    CallInfo accept_video_call(string call_token, sequence<AudioCodec> preferred_codecs, sequence<VideoCodec> video_codecs);
+
+    /// Present only on a connected call that negotiated a video track.
+    VideoSession? video_session(string call_id);
 
     /// `make_call_with_id` with an id the core picks. The app learns the id
     /// only from the `Dialing` event, which is delivered asynchronously, so

@@ -237,6 +237,8 @@ struct InstanceState {
     /// Refuse an RTP/SAVP call offer as a PBX without SRTP does (488),
     /// reported the way the gateway reports it (`Some(body)` is the 502 body).
     refuse_savp: Mutex<Option<String>>,
+    refuse_video: AtomicBool,
+    video: video::VideoSlot,
 }
 
 /// One gateway instance on loopback.
@@ -256,6 +258,8 @@ impl Instance {
             relay: Mutex::new(None),
             reject_tokens: AtomicBool::new(false),
             refuse_savp: Mutex::new(None),
+            refuse_video: AtomicBool::new(false),
+            video: video::VideoSlot::default(),
         });
         Self::serve(Arc::clone(&state), listener);
         Self(state)
@@ -440,11 +444,36 @@ fn respond(state: &InstanceState, method: &str, path: &str, body: &str) -> (u16,
                     return (502, refusal);
                 }
             }
+            if sdp.contains("m=video ") && state.refuse_video.load(Ordering::Relaxed) {
+                return (
+                    502,
+                    r#"{"error":"media_not_acceptable","sip_status":488}"#.into(),
+                );
+            }
             relay.signal(sdp);
+            let mut reply = relay.answer_sdp();
+            if sdp.contains("m=video ") {
+                let local = sdp
+                    .lines()
+                    .map(|line| {
+                        if line.starts_with("c=") {
+                            "c=IN IP4 127.0.0.1"
+                        } else {
+                            line
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                reply = runtime().block_on(state.video.answer(
+                    &local,
+                    reply,
+                    &[VideoCodec::H264, VideoCodec::Vp8],
+                ));
+            }
             let n = state.next.fetch_add(1, Ordering::Relaxed);
             let answer = serde_json::json!({
                 "call_token": format!("{}-call{n}", state.name),
-                "sdp_answer": relay.answer_sdp(),
+                "sdp_answer": reply,
             });
             (200, answer.to_string())
         }
@@ -1324,4 +1353,90 @@ fn an_incoming_plain_offer_is_answered_plain_and_says_so() {
     });
     assert!(!engine.call_is_encrypted(info.call_id.clone()));
     engine.hangup(info.call_id).unwrap();
+}
+
+#[test]
+fn video_488_retries_secure_audio_before_changing_the_media_profile() {
+    let gw = Instance::start("video");
+    let relay = Relay::start();
+    relay.use_srtp(true);
+    gw.with_relay(&relay);
+    gw.0.refuse_video.store(true, Ordering::Relaxed);
+    let (engine, _, speaker) = engine(&[&gw]);
+    engine.register_device(registration()).unwrap();
+    let id = new_outgoing_call_id();
+    let call = engine
+        .make_video_call_with_id(
+            id.clone(),
+            "1002".into(),
+            registration().sip,
+            vec![AudioCodec::Pcmu],
+            vec![VideoCodec::H264],
+        )
+        .unwrap();
+    assert!(call.encrypted);
+    assert!(engine.video_session(id.clone()).is_none());
+    let offers: Vec<_> = bodies(&gw, "/v1/calls")
+        .iter()
+        .map(|b| sdp_of(b, "sdp_offer"))
+        .collect();
+    assert_eq!(offers.len(), 2);
+    assert!(offers[0].contains("m=video "));
+    assert_eq!(offers[0].split_once("m=video ").unwrap().0, offers[1]);
+    assert!(offers[1].contains(" RTP/SAVP "));
+    let port = local_port_of(&engine, &id);
+    wait_until(
+        "audio survives rejected video",
+        Duration::from_secs(3),
+        || relay.heard_from(port) >= 4 && tone(&speaker) >= 4,
+    );
+    engine.hangup(id).unwrap();
+}
+
+#[test]
+fn encrypted_video_and_audio_flow_on_the_same_mobile_call_until_hangup() {
+    let gw = Instance::start("video");
+    let relay = Relay::start();
+    relay.use_srtp(true);
+    gw.with_relay(&relay);
+    let (engine, _, speaker) = engine(&[&gw]);
+    engine.register_device(registration()).unwrap();
+    let id = new_outgoing_call_id();
+    let call = engine
+        .make_video_call_with_id(
+            id.clone(),
+            "1002".into(),
+            registration().sip,
+            vec![AudioCodec::Pcmu],
+            vec![VideoCodec::Vp8, VideoCodec::H264],
+        )
+        .unwrap();
+    assert!(call.encrypted);
+    let tx = engine.video_session(id.clone()).unwrap();
+    let rx = gw.0.video.active().unwrap();
+    assert!(tx.info().encrypted && rx.info().encrypted);
+    assert_eq!(tx.info().codec, VideoCodec::H264);
+    assert!(!tx.info().sending);
+    let mut key = vec![0, 0, 0, 1, 0x65];
+    key.resize(2800, 0x55);
+    assert!(tx.set_sending(true) && rx.set_sending(true));
+    assert!(tx.send_frame(key.clone(), 1) && rx.send_frame(key.clone(), 1));
+    wait_until("both video tracks", Duration::from_secs(2), || {
+        tx.info().received_packets == 3 && rx.info().received_packets == 3
+    });
+    assert_eq!(tx.receive_frame().unwrap().data, key);
+    assert_eq!(rx.receive_frame().unwrap().data, key);
+    let port = local_port_of(&engine, &id);
+    wait_until("voice during video", Duration::from_secs(3), || {
+        relay.heard_from(port) >= 5 && tone(&speaker) >= 5
+    });
+    engine.set_hold(id.clone(), true).unwrap();
+    assert!(tx.info().paused);
+    engine.set_hold(id.clone(), false).unwrap();
+    assert!(!tx.info().sending);
+    engine.hangup(id.clone()).unwrap();
+    assert!(engine.video_session(id).is_none());
+    assert!(tx.info().ended);
+    assert!(!tx.send_frame(key, 50_000));
+    gw.0.video.stop();
 }

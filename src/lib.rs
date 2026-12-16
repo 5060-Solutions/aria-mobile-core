@@ -21,6 +21,8 @@ mod quality;
 mod registration;
 mod tls;
 mod types;
+mod video;
+pub use video::{offered_video_codecs, VideoCodec, VideoFrame, VideoInfo, VideoSession};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1181,6 +1183,27 @@ impl AriaMobileEngine {
         call_token: String,
         preferred_codecs: Vec<AudioCodec>,
     ) -> Result<CallInfo, MobileError> {
+        self.accept_video_call(call_token, preferred_codecs, Vec::new())
+    }
+
+    pub fn video_session(&self, call_id: String) -> Option<Arc<VideoSession>> {
+        let calls = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let call = calls.get(&call_id)?;
+        if !matches!(call.info.state, CallState::Connected | CallState::OnHold) {
+            return None;
+        }
+        call.media.as_ref()?.video.active()
+    }
+
+    pub fn accept_video_call(
+        &self,
+        call_token: String,
+        preferred_codecs: Vec<AudioCodec>,
+        video_codecs: Vec<VideoCodec>,
+    ) -> Result<CallInfo, MobileError> {
         // Before anything else, so a refused accept has no side effects.
         let _reservation = self.reserve_accept(&call_token)?;
         let rt = runtime();
@@ -1232,6 +1255,10 @@ impl AriaMobileEngine {
             let (media_session, sdp_answer) =
                 media::create_answer_session(&offer.sdp_offer, &codecs, advertise).await?;
 
+            let sdp_answer = media_session
+                .video
+                .answer(&offer.sdp_offer, sdp_answer, &video_codecs)
+                .await;
             self.answer_offer(&token, offer, route, Some(media_session), sdp_answer)
                 .await
         })
@@ -1681,6 +1708,17 @@ impl AriaMobileEngine {
         credentials: SipCredentials,
         preferred_codecs: Vec<AudioCodec>,
     ) -> Result<CallInfo, MobileError> {
+        self.make_video_call_with_id(call_id, uri, credentials, preferred_codecs, Vec::new())
+    }
+
+    pub fn make_video_call_with_id(
+        &self,
+        call_id: String,
+        uri: String,
+        credentials: SipCredentials,
+        preferred_codecs: Vec<AudioCodec>,
+        video_codecs: Vec<VideoCodec>,
+    ) -> Result<CallInfo, MobileError> {
         let codecs = if preferred_codecs.is_empty() {
             self.codec_prefs
                 .read()
@@ -1694,7 +1732,11 @@ impl AriaMobileEngine {
             // Allocate RTP port and build SDP offer, once the call is
             // reserved, so a hangup meanwhile still finds it.
             let offer = async {
-                let (media_session, sdp_offer) = media::create_offer_session(&codecs).await?;
+                let (media_session, mut sdp_offer) = media::create_offer_session(&codecs).await?;
+                media_session
+                    .video
+                    .offer(&mut sdp_offer, &video_codecs)
+                    .await;
                 Ok((Some(media_session), sdp_offer))
             };
             self.dial(call_id, uri, credentials, offer).await
@@ -1928,10 +1970,13 @@ impl AriaMobileEngine {
             call.info.encrypted,
         );
         let state = match progress {
-            CallProgress::Redial => {
+            CallProgress::Redial { plain } => {
                 if let Some(session) = session {
                     session.pause_early();
-                    session.set_offered_srtp_key(None);
+                    session.video.cancel_offer();
+                    if plain {
+                        session.set_offered_srtp_key(None);
+                    }
                 }
                 CallState::Dialing
             }
@@ -2104,6 +2149,20 @@ impl AriaMobileEngine {
                     }
                 }
             }
+            // A 488 for the combined offer does not establish that the
+            // far end refused encryption. Retry voice with the SAME key.
+            let audio_only = sdp_offer.split_once("m=video ").map(|(voice, _)| voice);
+            if matches!(
+                result,
+                Err(gateway_client::MakeCallFailure::MediaNotAcceptable)
+            ) {
+                if let Some(voice) = audio_only {
+                    let _ = updates
+                        .send(gateway_client::CallProgress::Redial { plain: false })
+                        .await;
+                    result = place(voice.to_owned()).await;
+                }
+            }
             // The PBX refused SRTP outright (488, as the gateway reports
             // it): place the call once more offering plain RTP. The call is
             // then reported `encrypted = false`. Only on that explicit
@@ -2115,13 +2174,15 @@ impl AriaMobileEngine {
                 result,
                 Err(gateway_client::MakeCallFailure::MediaNotAcceptable)
             ) {
-                if let Some(plain) = media::plain_rtp_offer(&sdp_offer) {
+                if let Some(plain) = media::plain_rtp_offer(audio_only.unwrap_or(&sdp_offer)) {
                     log::warn!(
                         "The PBX refused SRTP (488); retrying once with plain RTP. \
                          The call will NOT be encrypted"
                     );
                     downgraded = true;
-                    let _ = updates.send(gateway_client::CallProgress::Redial).await;
+                    let _ = updates
+                        .send(gateway_client::CallProgress::Redial { plain: true })
+                        .await;
                     result = place(plain).await;
                 }
             }
@@ -2205,6 +2266,7 @@ impl AriaMobileEngine {
                 );
                 return Err(MobileError::Cancelled);
             }
+            media_session.video.confirm(&sdp_answer);
         }
 
         // Transition to connected

@@ -1,10 +1,10 @@
 ![5060 Solutions · Aria Mobile Core · One Rust core for iOS and Android](assets/aria-mobile-core.svg)
 
-[![Rust](https://img.shields.io/badge/Rust-core-0b0b0f?logo=rust)](Cargo.toml) [![Swift and Kotlin](https://img.shields.io/badge/UniFFI-Swift%20%2B%20Kotlin-0284c7)](src/aria_mobile.udl) [![Media](https://img.shields.io/badge/rtp--engine-0.2.0-087f72)](https://crates.io/crates/rtp-engine/0.2.0) [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-475569)](#license)
+[![Rust](https://img.shields.io/badge/Rust-core-0b0b0f?logo=rust)](Cargo.toml) [![Swift and Kotlin](https://img.shields.io/badge/UniFFI-Swift%20%2B%20Kotlin-0284c7)](src/aria_mobile.udl) [![Media](https://img.shields.io/badge/rtp--engine-0.2.2-087f72)](https://crates.io/crates/rtp-engine/0.2.2) [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-475569)](#license)
 
 **Aria Mobile Core** runs calls for [Aria on iPhone][ios] and [Aria on Android][android]. Both apps share call state, codec negotiation, encryption and recovery when a phone changes networks. Swift and Kotlin handle the system call screen, audio routes and device permissions.
 
-[Quick start](#quick-start) · [Call progress](#call-progress) · [Swift and Kotlin](#swift-and-kotlin) · [Media](#media) · [Build for phones](#build-for-phones) · [Integration guide](docs/integration.md)
+[Quick start](#quick-start) · [Call progress](#call-progress) · [Swift and Kotlin](#swift-and-kotlin) · [Media](#media) · [Video](docs/video.md) · [Build for phones](#build-for-phones) · [Integration guide](docs/integration.md)
 
 ## Quick start
 
@@ -73,9 +73,9 @@ Allocate the ID before scheduling the worker. Call `engine.hangup` with that ID 
 | [iOS][ios] and [Android][android] | CallKit or Telecom, audio routing, playback, capture and permissions |
 | [Mobile core](src/lib.rs) | Device registration, one shared call state machine and [SDP negotiation](src/media.rs) |
 | [Push gateway][gateway] | Authenticated signaling, SIP transactions and incoming push notifications |
-| [rtp-engine 0.2.0][rtp] | Codecs, RTP packets, STUN and SRTP used by the Rust media session |
+| [rtp-engine 0.2.2][rtp] | Codecs, RTP packets, STUN and SRTP used by the Rust media session |
 
-Audio flows between the phone and the negotiated endpoint, often a PBX relay. The HTTP gateway carries signaling. The core offers Opus, PCMU, PCMA and G.729, and negotiates telephone events for DTMF. The mobile build uses platform audio devices. Video packet support in the engine is separate from camera access in the apps.
+Audio flows between the phone and the negotiated endpoint, often a PBX relay. The HTTP gateway carries signaling. The core offers Opus, PCMU, PCMA and G.729, and negotiates telephone events for DTMF. The mobile build uses platform audio devices. For [one-to-one video](docs/video.md), the core negotiates H.264 or VP8 and moves compressed pictures over a separate RTP/RTCP pair. The phone app owns camera permission, explicit sharing, the encoder and the display.
 
 - **Encryption** — Use `CallInfo.encrypted` for the negotiated audio state. Plain RTP is possible. [Show it clearly](docs/integration.md#media-encryption).
 - **Network changes** — Move the call from Wi-Fi to cellular with a new media address. [Follow the rebind sequence](docs/integration.md#network-changes).

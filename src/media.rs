@@ -56,6 +56,7 @@ pub type AiTap = std::sync::Arc<aria_ai_core::session::CallSession>;
 
 /// A media session for mobile — processes RTP with platform audio bridge.
 pub struct MobileMediaSession {
+    pub(crate) video: crate::video::VideoSlot,
     /// The RTP socket. Replaced by [`Rebinder::rebind`] after a network
     /// change; both RTP threads read it per packet, so they move with it.
     rtp_socket: SocketSlot,
@@ -165,6 +166,7 @@ fn current_socket(slot: &SocketSlot) -> Arc<UdpSocket> {
 /// Holds only shared handles, so it is used without the call map locked.
 #[derive(Clone)]
 pub struct Rebinder {
+    video: crate::video::VideoSlot,
     socket: SocketSlot,
     local_port: Arc<AtomicU16>,
     remote_addr: Arc<Mutex<SocketAddr>>,
@@ -317,7 +319,8 @@ impl Rebinder {
     /// a peer that declined SRTP for it again could get the move refused.
     pub fn reoffer_sdp(&self, ip: &str, port: u16) -> String {
         let key = locked(&self.srtp.local_key).clone();
-        build_sdp_offer(port, ip, &[self.codec], key.as_deref())
+        self.video
+            .reoffer(build_sdp_offer(port, ip, &[self.codec], key.as_deref()))
     }
 
     /// Apply the answer to a re-offer: send to the address it gives, and
@@ -331,6 +334,7 @@ impl Rebinder {
     ///   call with `encrypted = false`.
     /// - A crypto line on a plain call is ignored: we offered none.
     pub fn apply_answer(&self, sdp: &str) -> bool {
+        self.video.retarget(sdp);
         if let Some((addr, _)) = parse_sdp_remote(sdp) {
             if !addr.ip().is_unspecified() && addr.port() != 0 {
                 *locked(&self.remote_addr) = addr;
@@ -419,6 +423,12 @@ const HEAVY_LOAD_LATE_PER_SECOND: f64 = 1.0;
 /// A session's place in a local conference: the mixer and the leg index.
 type ConferenceSlot = Arc<Mutex<Option<(Arc<Conference>, usize)>>>;
 
+impl Drop for MobileMediaSession {
+    fn drop(&mut self) {
+        self.video.stop();
+    }
+}
+
 impl MobileMediaSession {
     /// Create a new media session bound to a local UDP port.
     pub async fn new(remote_addr: SocketAddr, codec: AudioCodec) -> Result<Self, MobileError> {
@@ -435,6 +445,7 @@ impl MobileMediaSession {
         let running = Arc::new(AtomicBool::new(true));
 
         Ok(Self {
+            video: crate::video::VideoSlot::default(),
             rtp_socket: Arc::new(std::sync::RwLock::new(Arc::new(socket))),
             remote_addr: Arc::new(Mutex::new(remote_addr)),
             local_port: Arc::new(AtomicU16::new(local_port)),
@@ -511,6 +522,7 @@ impl MobileMediaSession {
     /// A handle that moves this session to a new socket (see [`Rebinder`]).
     pub fn rebinder(&self) -> Rebinder {
         Rebinder {
+            video: self.video.clone(),
             socket: Arc::clone(&self.rtp_socket),
             local_port: Arc::clone(&self.local_port),
             remote_addr: Arc::clone(&self.remote_addr),
@@ -724,17 +736,13 @@ impl MobileMediaSession {
                         // A packet that fails to authenticate is dropped, not
                         // played: on an encrypted call, anything that does not
                         // carry a valid tag did not come from the peer.
-                        let plain: Vec<u8>;
                         let payload_bytes: &[u8] = {
                             let mut ctx = srtp_in
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             match ctx.as_mut() {
-                                Some(ctx) => match ctx.unprotect_rtp(&buf[..len]) {
-                                    Ok(p) => {
-                                        plain = p;
-                                        &plain
-                                    }
+                                Some(ctx) => match ctx.unprotect_rtp_in_place(&mut buf[..len]) {
+                                    Ok(p) => p,
                                     Err(e) => {
                                         log::debug!("SRTP: dropping unauthenticated packet: {e}");
                                         continue;
@@ -747,7 +755,7 @@ impl MobileMediaSession {
                         silence.heard(std::time::Instant::now());
 
                         // Parse RTP header
-                        let header = match rtp_engine::rtp::RtpHeader::parse(payload_bytes) {
+                        let header = match rtp_engine::rtp::RtpView::parse(payload_bytes) {
                             Some(h) => h,
                             None => continue,
                         };
@@ -769,12 +777,8 @@ impl MobileMediaSession {
                             continue;
                         }
 
-                        // From the decrypted packet: on an SRTP call `buf` is
-                        // still ciphertext with the auth tag on the end, and
-                        // decoding it played noise.
-                        let Some(payload) = payload_bytes.get(header.header_length()..) else {
-                            continue;
-                        };
+                        // RtpView excludes both extensions and RTP padding.
+                        let payload = header.payload;
                         if payload.is_empty() {
                             continue;
                         }
@@ -900,6 +904,8 @@ impl MobileMediaSession {
 
                     log::info!("RTP TX thread started, ssrc={}, pt={}", ssrc, pt);
 
+                    // Reuse the wire buffer across 20 ms audio frames.
+                    let mut packet = Vec::with_capacity(1500);
                     while running.load(Ordering::Relaxed) {
                         // Wait for this frame's slot on a fixed 20 ms grid, not
                         // 20 ms after the last frame was finished (see FramePacer).
@@ -1026,8 +1032,14 @@ impl MobileMediaSession {
                         let timestamp = tx_ts.load(Ordering::Relaxed);
                         tx_ts.store(timestamp.wrapping_add(frame_samples), Ordering::Relaxed);
                         let header = rtp_engine::rtp::RtpHeader::new(pt, 0, timestamp, ssrc);
-                        let mut packet = header.to_bytes();
+                        packet.resize(12, 0);
+                        if header.write_packet(&[], &mut packet).is_none() {
+                            continue;
+                        }
                         encoder.encode(&pcm, &mut packet);
+                        if packet.len() == 12 {
+                            continue;
+                        }
 
                         // Encrypt, when SRTP was negotiated. A protect failure
                         // drops the frame rather than sending it in the clear —
@@ -1045,14 +1057,9 @@ impl MobileMediaSession {
                             let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
                             packet[2..4].copy_from_slice(&seq.to_be_bytes());
                             if let Some(ctx) = ctx.as_mut() {
-                                match ctx.protect_rtp(&packet) {
-                                    Ok(sealed) => packet = sealed,
-                                    Err(e) => {
-                                        log::warn!(
-                                            "SRTP: dropping frame we could not protect: {e}"
-                                        );
-                                        continue;
-                                    }
+                                if let Err(e) = ctx.protect_rtp_in_place(&mut packet) {
+                                    log::warn!("SRTP: dropping frame we could not protect: {e}");
+                                    continue;
                                 }
                             }
                         }
@@ -1075,6 +1082,7 @@ impl MobileMediaSession {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
+        self.video.stop();
     }
 
     /// Mix `first` and `second` into one local conference: each far end
@@ -1086,6 +1094,8 @@ impl MobileMediaSession {
     /// Both sessions must be off hold for audio to flow; a held leg is
     /// silence both ways, as outside a conference.
     pub fn join_conference(first: &MobileMediaSession, second: &MobileMediaSession) {
+        first.video.conference(true);
+        second.video.conference(true);
         let conference = Arc::new(Conference::new(
             first.codec().clock_rate(),
             second.codec().clock_rate(),
@@ -1128,6 +1138,7 @@ impl MobileMediaSession {
     /// Leave the local conference, if in one. From the next frame this
     /// session plays and captures on its own again.
     pub fn leave_conference(&self) {
+        self.video.conference(false);
         *self
             .conference
             .lock()
@@ -1145,6 +1156,7 @@ impl MobileMediaSession {
     /// audio. Call waiting relies on this: the bridge is shared, and only the
     /// active call may use it.
     pub fn set_hold(&self, on_hold: bool) {
+        self.video.hold(on_hold);
         self.on_hold.store(on_hold, Ordering::Relaxed);
         if on_hold {
             // A held call does not own the speaker, and nothing counts as
@@ -2472,7 +2484,7 @@ fn audio_lines(sdp: &str) -> impl Iterator<Item = &str> {
         })
 }
 
-fn audio_crypto(sdp: &str) -> Option<String> {
+pub(crate) fn audio_crypto(sdp: &str) -> Option<String> {
     audio_lines(sdp).find_map(rtp_engine::srtp::parse_sdp_crypto)
 }
 
