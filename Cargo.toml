@@ -56,7 +56,7 @@ aria-ai-core = { path = "../aria-ai-core", optional = true, default-features = f
 # RTP media engine (no device feature on mobile — we use platform audio).
 # Keep one libopus in the application. opusic-c builds the reference codec
 # from source with CMake. Enable camera-independent video RTP on both OSes.
-rtp-engine = { version = "=0.2.0", default-features = false, features = ["g711", "opus", "srtp", "video"] }
+rtp-engine = { version = "=0.2.4", default-features = false, features = ["g711", "opus", "srtp", "video"] }
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
