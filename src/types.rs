@@ -34,6 +34,13 @@ pub struct DeviceRegistration {
     /// so the PBX may send it an originate request. Apps that handle the
     /// request set this to true.
     pub originate: bool,
+    /// Hardware model shown to the user in the device list, e.g. "Pixel 8 Pro".
+    /// The core sanitizes it before sending (printable ASCII, no `( ) ; ,`,
+    /// at most 64 characters) and omits it when nothing is left, which keeps
+    /// what the gateway has stored.
+    pub device_model: Option<String>,
+    /// App version, e.g. "1.4.2". Sanitized and omitted like `device_model`.
+    pub app_version: Option<String>,
     pub sip: SipCredentials,
 }
 

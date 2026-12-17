@@ -108,6 +108,12 @@ dictionary DeviceRegistration {
     /// (`fetch_originate_refer`). Sent as `originate` on every registration,
     /// including a push-token or alert-token refresh; false by default.
     boolean originate = false;
+    /// Hardware model for the gateway's device list, e.g. "Pixel 8 Pro". The
+    /// core sanitizes it (printable ASCII, no ( ) ; , and at most 64
+    /// characters) and sends nothing when it is empty or blank.
+    string? device_model = null;
+    /// App version, e.g. "1.4.2". Sanitized and omitted like `device_model`.
+    string? app_version = null;
     SipCredentials sip;
 };
 

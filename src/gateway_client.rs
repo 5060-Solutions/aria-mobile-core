@@ -334,6 +334,46 @@ struct RegisterDeviceRequest {
     sip_port: u16,
     sip_auth_username: Option<String>,
     sip_display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_version: Option<String>,
+}
+
+/// Longest `device_model` / `app_version` the gateway accepts.
+const DEVICE_FIELD_MAX: usize = 64;
+
+/// Make an app-supplied `device_model` or `app_version` acceptable to the
+/// gateway (`POST /v1/devices`): every character outside printable ASCII, and
+/// each of `( ) ; ,`, becomes a space; runs of spaces collapse; the result is
+/// trimmed and cut to 64 characters. `None` when nothing is left.
+pub(crate) fn sanitize_device_field(raw: Option<&str>) -> Option<String> {
+    let mut out = String::new();
+    for c in raw?.chars() {
+        let ok = matches!(c, '\u{20}'..='\u{7e}') && !matches!(c, '(' | ')' | ';' | ',');
+        let c = if ok { c } else { ' ' };
+        if c == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        out.push(c);
+    }
+    // Everything left is ASCII, so cutting at a byte index is a char boundary.
+    out.truncate(DEVICE_FIELD_MAX);
+    let out = out.trim_end();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.to_string())
+    }
+}
+
+/// True when a 400 body is the gateway's `{"error":"invalid_field"}`.
+fn is_invalid_field(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str().map(str::to_owned)))
+        .as_deref()
+        == Some("invalid_field")
 }
 
 #[derive(Deserialize)]
@@ -971,7 +1011,7 @@ impl GatewayClient {
     ) -> Result<(DeviceRegistrationResponse, Route), MobileError> {
         // Let the gateway handle SIP registrar resolution itself —
         // passing a resolved IP:port can break the gateway's DNS parser.
-        let req = RegisterDeviceRequest {
+        let mut req = RegisterDeviceRequest {
             platform: registration.platform.clone(),
             push_token: registration.push_token.clone(),
             bundle_id: registration.bundle_id.clone(),
@@ -985,15 +1025,40 @@ impl GatewayClient {
             sip_port: registration.sip.port,
             sip_auth_username: registration.sip.auth_username.clone(),
             sip_display_name: registration.sip.display_name.clone(),
+            device_model: sanitize_device_field(registration.device_model.as_deref()),
+            app_version: sanitize_device_field(registration.app_version.as_deref()),
         };
 
-        let (resp, route) = Self::send_on(routes, "Device registration", |r| {
+        let (mut resp, mut route) = Self::send_on(routes.clone(), "Device registration", |r| {
             r.client()
                 .post(r.url("/v1/devices"))
                 .bearer_auth(token)
                 .json(&req)
         })
         .await?;
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST
+            && (req.device_model.is_some() || req.app_version.is_some())
+        {
+            // The core sanitizes both fields, so this means the gateway's
+            // rule moved. Registration (and with it call pushes) matters more
+            // than a device name: send once more without them, never again.
+            let body = resp.bytes().await.unwrap_or_default();
+            if is_invalid_field(&body) {
+                log::warn!("gateway refused device_model/app_version; registering without them");
+                req.device_model = None;
+                req.app_version = None;
+                (resp, route) = Self::send_on(routes, "Device registration", |r| {
+                    r.client()
+                        .post(r.url("/v1/devices"))
+                        .bearer_auth(token)
+                        .json(&req)
+                })
+                .await?;
+            } else {
+                log::error!("Device registration failed: 400");
+                return Err(MobileError::RegistrationFailed);
+            }
+        }
         if !resp.status().is_success() {
             log::error!("Device registration failed: {}", resp.status());
             return Err(status_error(resp.status(), MobileError::RegistrationFailed));
@@ -1654,6 +1719,59 @@ impl GatewayClient {
 
 #[cfg(test)]
 mod tests {
+    fn clean(s: &str) -> Option<String> {
+        sanitize_device_field(Some(s))
+    }
+
+    #[test]
+    fn device_field_keeps_plain_ascii() {
+        assert_eq!(clean("Pixel 8 Pro").as_deref(), Some("Pixel 8 Pro"));
+        assert_eq!(clean("1.4.2-beta+7").as_deref(), Some("1.4.2-beta+7"));
+    }
+
+    #[test]
+    fn device_field_replaces_forbidden_characters_with_spaces() {
+        assert_eq!(
+            clean("Galaxy S24 (Ultra)").as_deref(),
+            Some("Galaxy S24 Ultra")
+        );
+        assert_eq!(clean("a;b,c").as_deref(), Some("a b c"));
+        assert_eq!(clean("a\r\nb\tc\0d\x7fe").as_deref(), Some("a b c d e"));
+        assert_eq!(
+            clean("iPhone 15 Pr\u{f6} \u{1f4f1}").as_deref(),
+            Some("iPhone 15 Pr")
+        );
+        assert_eq!(clean("caf\u{e9}").as_deref(), Some("caf"));
+    }
+
+    #[test]
+    fn device_field_collapses_and_trims_spaces() {
+        assert_eq!(clean("  a   b  ").as_deref(), Some("a b"));
+        assert_eq!(clean("(x)").as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn device_field_is_cut_to_64_characters() {
+        let sixty_four = "a".repeat(64);
+        assert_eq!(clean(&sixty_four).as_deref(), Some(sixty_four.as_str()));
+        assert_eq!(clean(&"a".repeat(65)).as_deref(), Some(sixty_four.as_str()));
+        assert_eq!(clean(&"a".repeat(500)).unwrap().len(), 64);
+        // A cut that lands after a space leaves no trailing space.
+        let spaced = format!("{} b", "a".repeat(63));
+        assert_eq!(clean(&spaced).as_deref(), Some("a".repeat(63).as_str()));
+        // Multi-byte text is replaced before the cut, so no boundary splits.
+        assert_eq!(clean(&"\u{e9}".repeat(100)), None);
+    }
+
+    #[test]
+    fn device_field_is_omitted_when_nothing_is_left() {
+        assert_eq!(sanitize_device_field(None), None);
+        assert_eq!(clean(""), None);
+        assert_eq!(clean("   \t\n "), None);
+        assert_eq!(clean("();,"), None);
+        assert_eq!(clean("\u{65e5}\u{672c}"), None);
+    }
+
     use super::*;
 
     // Regression test for the SRV-failover TLS hostname bug: failover URLs must
