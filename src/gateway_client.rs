@@ -345,12 +345,13 @@ const DEVICE_FIELD_MAX: usize = 64;
 
 /// Make an app-supplied `device_model` or `app_version` acceptable to the
 /// gateway (`POST /v1/devices`): every character outside printable ASCII, and
-/// each of `( ) ; ,`, becomes a space; runs of spaces collapse; the result is
+/// each of `( ) ; , \ "`, becomes a space; runs of spaces collapse; the result is
 /// trimmed and cut to 64 characters. `None` when nothing is left.
 pub(crate) fn sanitize_device_field(raw: Option<&str>) -> Option<String> {
     let mut out = String::new();
     for c in raw?.chars() {
-        let ok = matches!(c, '\u{20}'..='\u{7e}') && !matches!(c, '(' | ')' | ';' | ',');
+        let ok =
+            matches!(c, '\u{20}'..='\u{7e}') && !matches!(c, '(' | ')' | ';' | ',' | '\\' | '"');
         let c = if ok { c } else { ' ' };
         if c == ' ' && (out.is_empty() || out.ends_with(' ')) {
             continue;
@@ -1742,6 +1743,15 @@ mod tests {
             Some("iPhone 15 Pr")
         );
         assert_eq!(clean("caf\u{e9}").as_deref(), Some("caf"));
+    }
+
+    #[test]
+    fn device_field_replaces_backslashes_and_quotes() {
+        assert_eq!(clean("1.4.2\\").as_deref(), Some("1.4.2"));
+        assert_eq!(clean("a\\b").as_deref(), Some("a b"));
+        assert_eq!(clean("say \"hi\"").as_deref(), Some("say hi"));
+        assert_eq!(clean("\\\\\\"), None);
+        assert_eq!(clean("\"\\\""), None);
     }
 
     #[test]
