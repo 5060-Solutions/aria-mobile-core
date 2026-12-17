@@ -617,6 +617,8 @@ fn registration() -> DeviceRegistration {
         bundle_id: None,
         alert_token: None,
         originate: false,
+        device_model: None,
+        app_version: None,
         sip: SipCredentials {
             username: "1001".into(),
             password: "pw".into(),

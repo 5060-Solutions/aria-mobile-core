@@ -96,6 +96,10 @@ An engine constructed with an empty `api_key` has no token: methods that need th
   - Android logs at Info in release builds;
   - the STUN fallback address is the interface towards the media peer.
 
+## Device model and app version
+
+`DeviceRegistration.device_model` (for example "Pixel 8 Pro") and `app_version` (for example "1.4.2") are optional and shown in the gateway's device list. The core sanitizes both before sending, so the gateway never answers 400 `invalid_field`: every character outside printable ASCII (0x20-0x7E), and each of `( ) ; , \ "`, becomes a space, runs of spaces collapse, the result is trimmed and cut to 64 characters. A field with nothing left is not sent, and the gateway keeps what it has stored for the device. Token refreshes and re-registrations send the stored values again. If a gateway still answers `invalid_field`, the core registers once more without the two fields and does not retry further.
+
 ## Gateway failover
 
 **Which name.** For an `https://` base URL the core looks up the SRV record `_sips._tcp.<gateway host>` (for `http://`, `_sip._tcp.<host>`) through `register_device`. For production that is `_sips._tcp.push.ariaroute.com`. With no SRV records, it uses the base URL's own A/AAAA records on its port (443). Each SRV target becomes one gateway *instance*. Requests to it keep the gateway's domain in the URL, so TLS is checked against `push.ariaroute.com`, while the connection goes to the target's address. So every instance must serve a certificate for the gateway domain. Targets are ordered by priority, and the first one is the *preferred* instance.

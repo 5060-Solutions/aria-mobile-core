@@ -5536,6 +5536,8 @@ mod tests {
             bundle_id: None,
             alert_token: None,
             originate: false,
+            device_model: None,
+            app_version: None,
             sip: SipCredentials {
                 username: "1001".into(),
                 password: "pw".into(),
@@ -5811,6 +5813,66 @@ mod tests {
         assert_eq!(bodies[1]["originate"], true, "push-token refresh");
         assert_eq!(bodies[2]["originate"], true, "alert-token refresh");
         assert_eq!(bodies[3]["originate"], false);
+    }
+
+    #[test]
+    fn device_model_and_app_version_are_sent_sanitized_and_kept_on_refresh() {
+        let gw = MockGateway::start(|_| (200, r#"{"device_id":"d1","status":"ok"}"#.into()));
+        let (engine, _) = engine(&gw.base_url);
+        let mut reg = registration();
+        reg.device_model = Some("  Pixel (8); Pro\u{e9}  ".into());
+        reg.app_version = Some("1.4.2".into());
+        engine.register_device(reg).unwrap();
+        engine
+            .update_push_token("d1".into(), "push2".into())
+            .unwrap();
+        let mut blank = registration();
+        blank.device_model = Some("   ".into());
+        blank.app_version = None;
+        engine.register_device(blank).unwrap();
+
+        let bodies: Vec<serde_json::Value> = gw
+            .requests()
+            .iter()
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0]["device_model"], "Pixel 8 Pro");
+        assert_eq!(bodies[0]["app_version"], "1.4.2");
+        assert_eq!(bodies[1]["device_model"], "Pixel 8 Pro", "token refresh");
+        assert_eq!(bodies[1]["app_version"], "1.4.2", "token refresh");
+        let sent = bodies[2].as_object().unwrap();
+        assert!(!sent.contains_key("device_model"), "blank is not sent");
+        assert!(!sent.contains_key("app_version"), "absent is not sent");
+    }
+
+    #[test]
+    fn invalid_field_is_retried_once_without_the_fields_and_never_again() {
+        let gw = MockGateway::start(|req| {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            if body.get("device_model").is_some() || body.get("app_version").is_some() {
+                (
+                    400,
+                    r#"{"error":"invalid_field","field":"device_model"}"#.into(),
+                )
+            } else {
+                (200, r#"{"device_id":"d1","status":"ok"}"#.into())
+            }
+        });
+        let (lenient, _) = engine(&gw.base_url);
+        let mut reg = registration();
+        reg.device_model = Some("Pixel 8 Pro".into());
+        reg.app_version = Some("1.4.2".into());
+        lenient.register_device(reg).unwrap();
+        assert_eq!(gw.requests().len(), 2, "one try, one bare retry");
+
+        // A gateway that refuses even the bare request fails once, no loop.
+        let gw = MockGateway::start(|_| (400, r#"{"error":"invalid_field","field":"x"}"#.into()));
+        let (strict, _) = engine(&gw.base_url);
+        let mut reg = registration();
+        reg.device_model = Some("Pixel".into());
+        assert!(strict.register_device(reg).is_err());
+        assert_eq!(gw.requests().len(), 2);
     }
 
     #[test]
