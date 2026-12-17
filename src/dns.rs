@@ -8,10 +8,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
-use hickory_resolver::name_server::TokioConnectionProvider;
-use hickory_resolver::proto::rr::rdata::SRV;
-use hickory_resolver::TokioResolver;
+use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::proto::rr::{rdata::SRV, RData};
+use hickory_resolver::Resolver;
+
+#[cfg(test)]
+mod loopback;
+mod platform;
+use platform::PlatformDns;
+type MobileResolver = Resolver<PlatformDns>;
 
 /// A resolved SIP server target with priority/weight from SRV records.
 #[derive(Debug, Clone)]
@@ -39,15 +44,11 @@ struct CacheEntry {
 
 /// DNS SRV resolver with TTL-based caching.
 ///
-/// The nameservers come from the platform, never from hickory's built-in
-/// public ones: on Android the app passes the active network's DNS servers
-/// (`ConnectivityManager` / `LinkProperties`, which the core cannot read
-/// itself: there is no `/etc/resolv.conf`) through `set_dns_servers`; where
-/// none are supplied (iOS, desktop) the system configuration is read. The
-/// resolver is dropped and rebuilt on every network change and after any
-/// failed lookup, so it never keeps asking the previous network's servers.
+/// Android passes the active network's nameservers from `LinkProperties`.
+/// iOS uses `res_getservers`. If no servers are available for SRV, resolve
+/// the host through the OS. Rebuild on network changes and lookup failures.
 pub struct SrvResolver {
-    resolver: Mutex<Option<Arc<TokioResolver>>>,
+    resolver: Mutex<Option<Arc<MobileResolver>>>,
     /// Servers the platform supplied; `None` means read the system config.
     servers: RwLock<Option<Vec<Server>>>,
     builds: std::sync::atomic::AtomicUsize,
@@ -84,37 +85,18 @@ impl SrvResolver {
         opts
     }
 
-    /// The resolver configuration: the platform-supplied servers, else the
-    /// system's. Never a public resolver.
     fn config(&self) -> Result<(ResolverConfig, ResolverOpts), String> {
         let servers = self
             .servers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        match servers {
-            Some(ips) if !ips.is_empty() => Ok((config_for(&ips), Self::opts())),
-            _ => Ok(match hickory_resolver::system_conf::read_system_conf() {
-                Ok((c, _)) if !c.name_servers().is_empty() => (c, Self::opts()),
-                other => {
-                    // Android and iOS have no resolv.conf, and the platform
-                    // supplied nothing: use hickory's default resolver, as
-                    // before, rather than losing SRV altogether.
-                    log::warn!(
-                        "No DNS servers supplied and no usable system configuration ({}); \
-                         using the default resolver",
-                        other
-                            .err()
-                            .map_or_else(|| "empty".to_string(), |e| e.to_string())
-                    );
-                    (ResolverConfig::default(), Self::opts())
-                }
-            }),
-        }
+        let config = select_servers(servers.as_deref(), system_servers)?;
+        Ok((config, Self::opts()))
     }
 
     /// The current resolver, built if there is none.
-    fn resolver(&self) -> Result<Arc<TokioResolver>, String> {
+    fn resolver(&self) -> Result<Arc<MobileResolver>, String> {
         let mut slot = self
             .resolver
             .lock()
@@ -124,9 +106,10 @@ impl SrvResolver {
         }
         let (config, opts) = self.config()?;
         let r = Arc::new(
-            TokioResolver::builder_with_config(config, TokioConnectionProvider::default())
+            MobileResolver::builder_with_config(config, PlatformDns::default())
                 .with_options(opts)
-                .build(),
+                .build()
+                .map_err(|err| format!("DNS resolver setup failed: {err}"))?,
         );
         self.builds
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -251,25 +234,28 @@ impl SrvResolver {
             .await
             .map_err(|e| format!("SRV lookup failed for {}: {}", srv_name, e))?;
 
-        let mut valid_until = Some(lookup.as_lookup().valid_until());
-        let mut records: Vec<&SRV> = lookup.iter().collect();
+        let mut valid_until = Some(lookup.valid_until());
+        let mut records: Vec<&SRV> = lookup
+            .answers()
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::SRV(srv) => Some(srv),
+                _ => None,
+            })
+            .collect();
 
         // Sort by priority (ascending), then by weight (descending) within same priority
         records.sort_by(|a, b| {
-            a.priority()
-                .cmp(&b.priority())
-                .then_with(|| b.weight().cmp(&a.weight()))
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| b.weight.cmp(&a.weight))
         });
 
         let mut targets = Vec::new();
 
         for record in &records {
-            let host = record
-                .target()
-                .to_string()
-                .trim_end_matches('.')
-                .to_string();
-            let port = record.port();
+            let host = record.target.to_string().trim_end_matches('.').to_string();
+            let port = record.port;
 
             // Resolve the SRV target hostname to an IP address
             match tokio::time::timeout(self.query_timeout, resolver.lookup_ip(&host)).await {
@@ -280,8 +266,8 @@ impl SrvResolver {
                         targets.push(SrvTarget {
                             host: host.clone(),
                             port,
-                            priority: record.priority(),
-                            weight: record.weight(),
+                            priority: record.priority,
+                            weight: record.weight,
                             addr: SocketAddr::new(ip, port),
                         });
                     }
@@ -391,6 +377,34 @@ fn clamp_ttl(d: Duration) -> Duration {
     d.clamp(MIN_TTL, MAX_TTL)
 }
 
+// UniFFI does not initialise ndk_context for Hickory's Android reader.
+// iOS supplies the DNS servers through the same interface as Android.
+#[cfg(any(target_os = "android", target_os = "ios", target_os = "watchos"))]
+fn system_servers() -> Option<ResolverConfig> {
+    None
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "watchos")))]
+fn system_servers() -> Option<ResolverConfig> {
+    hickory_resolver::system_conf::read_system_conf()
+        .ok()
+        .map(|(config, _)| config)
+}
+
+/// Restrict SRV queries to the current network. When no configuration is
+/// available, returning an error selects the ordinary OS A/AAAA fallback.
+fn select_servers(
+    supplied: Option<&[Server]>,
+    system: impl FnOnce() -> Option<ResolverConfig>,
+) -> Result<ResolverConfig, String> {
+    if let Some(servers) = supplied.filter(|s| !s.is_empty()) {
+        return Ok(config_for(servers));
+    }
+    system()
+        .filter(|cfg| !cfg.name_servers().is_empty())
+        .ok_or_else(|| "Network DNS unavailable for SRV".to_string())
+}
+
 /// A resolver configuration naming exactly `servers` (port 53, UDP then
 /// TCP). A link-local IPv6 server keeps its scope id, which says which
 /// interface it is on.
@@ -400,21 +414,17 @@ fn clamp_ttl(d: Duration) -> Duration {
 /// only answers over TLS yields no SRV answers, and the lookup falls back to
 /// A/AAAA through the platform resolver.
 fn config_for(servers: &[Server]) -> ResolverConfig {
-    use hickory_resolver::config::NameServerConfig;
-    use hickory_resolver::proto::xfer::Protocol;
-    let mut group = NameServerConfigGroup::new();
-    for s in servers {
-        for protocol in [Protocol::Udp, Protocol::Tcp] {
-            group.push(NameServerConfig {
-                socket_addr: s.socket_addr(53),
-                protocol,
-                tls_dns_name: None,
-                http_endpoint: None,
-                trust_negative_responses: false,
-                bind_addr: None,
-            });
-        }
-    }
+    let group = servers
+        .iter()
+        .map(|s| {
+            let mut config = NameServerConfig::udp_and_tcp(s.ip);
+            config.trust_negative_responses = false;
+            if s.is_link_local() && s.scope_id != 0 {
+                platform::set_interface(&mut config, s.scope_id);
+            }
+            config
+        })
+        .collect();
     ResolverConfig::from_parts(None, vec![], group)
 }
 
@@ -436,7 +446,7 @@ impl Server {
     }
 
     fn is_link_local(&self) -> bool {
-        matches!(self.ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
+        matches!(self.ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
     }
 
     /// "192.168.1.1", "fe80::1%wlan0" or "fe80::1%23" (an interface name or index).
@@ -504,16 +514,13 @@ mod tests {
     #[test]
     fn the_config_names_exactly_the_servers_the_platform_supplied() {
         let cfg = config_for(&[ip("192.168.1.1"), ip("fd00::1")]);
-        let addrs: std::collections::HashSet<IpAddr> = cfg
-            .name_servers()
-            .iter()
-            .map(|n| n.socket_addr.ip())
-            .collect();
+        let addrs: std::collections::HashSet<IpAddr> =
+            cfg.name_servers().iter().map(|n| n.ip).collect();
         assert_eq!(addrs, [ip("192.168.1.1").ip, ip("fd00::1").ip].into());
         assert!(
-            cfg.name_servers()
-                .iter()
-                .all(|n| n.socket_addr.port() == 53),
+            cfg.name_servers().iter().all(|n| n.connections.len() == 2
+                && n.connections.iter().all(|c| c.port == 53)
+                && !n.trust_negative_responses),
             "plain DNS on 53"
         );
     }
@@ -523,11 +530,13 @@ mod tests {
         let r = SrvResolver::new();
         r.set_servers(vec![ip("10.0.0.1")]);
         let (cfg, _) = r.config().unwrap();
-        assert_eq!(cfg.name_servers().len(), 2, "UDP and TCP of one server");
-        assert!(cfg
-            .name_servers()
-            .iter()
-            .all(|n| n.socket_addr.ip() == ip("10.0.0.1").ip));
+        assert_eq!(cfg.name_servers().len(), 1);
+        assert_eq!(
+            cfg.name_servers()[0].connections.len(),
+            2,
+            "UDP and TCP of one server"
+        );
+        assert!(cfg.name_servers().iter().all(|n| n.ip == ip("10.0.0.1").ip));
         runtime_guard(|| {
             r.resolver().unwrap();
             r.resolver().unwrap();
@@ -536,10 +545,7 @@ mod tests {
             r.resolver().unwrap();
             assert_eq!(r.builds(), 2, "new servers, new resolver");
             let (cfg, _) = r.config().unwrap();
-            assert!(cfg
-                .name_servers()
-                .iter()
-                .all(|n| n.socket_addr.ip() == ip("10.9.9.9").ip));
+            assert!(cfg.name_servers().iter().all(|n| n.ip == ip("10.9.9.9").ip));
         });
     }
 
@@ -573,15 +579,16 @@ mod tests {
     }
 
     #[test]
-    fn with_nothing_supplied_and_no_system_config_the_default_resolver_is_used() {
-        let r = SrvResolver::new();
-        // No list at all, and an empty one: both come out with name servers
-        // (the system's where it can be read, hickory's default where not).
-        let (cfg, _) = r.config().unwrap();
-        assert!(!cfg.name_servers().is_empty());
-        r.set_servers(vec![]);
-        let (cfg, _) = r.config().unwrap();
-        assert!(!cfg.name_servers().is_empty());
+    fn missing_or_empty_network_dns_never_selects_a_public_resolver() {
+        for supplied in [None, Some([].as_slice())] {
+            assert!(select_servers(supplied, || None).is_err());
+            assert!(select_servers(supplied, || Some(config_for(&[]))).is_err());
+            let system =
+                select_servers(supplied, || Some(config_for(&[ip("192.0.2.53")]))).unwrap();
+            assert_eq!(system.name_servers()[0].ip, ip("192.0.2.53").ip);
+        }
+        let active = select_servers(Some(&[ip("fd00::5")]), || panic!("already supplied")).unwrap();
+        assert_eq!(active.name_servers()[0].ip, ip("fd00::5").ip);
     }
 
     #[test]
@@ -591,7 +598,7 @@ mod tests {
         assert_eq!(clamp_ttl(Duration::from_secs(86_400)), MAX_TTL);
     }
 
-    /// `TokioAsyncResolver::tokio` wants a runtime.
+    /// Building a resolver requires a running Tokio runtime.
     fn runtime_guard(f: impl FnOnce()) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

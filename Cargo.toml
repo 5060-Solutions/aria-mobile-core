@@ -87,13 +87,8 @@ url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# DNS SRV resolution.
-#
-# Held at 0.25: 0.26 replaced NameServerConfig's `socket_addr` with a bare
-# `IpAddr`, which drops the scope id that src/dns.rs keeps for a link-local
-# IPv6 server (`fe80::1%wlan0`). On a network whose only DNS server is
-# link-local, SRV would then quietly stop working.
-hickory-resolver = { version = "0.25", features = ["tokio", "system-config"] }
+# DNS SRV resolution. src/dns/platform.rs preserves IPv6 interface scopes.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio"] }
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
@@ -105,12 +100,17 @@ zeroize = "1.9"
 base64 = "0.23"
 libc = "0.2"
 
+# The mobile clients pass DNS explicitly. A UniFFI library does not own the
+# Android NDK context required by Hickory's Android system-config feature.
+[target.'cfg(not(any(target_os = "android", target_os = "ios", target_os = "watchos")))'.dependencies]
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config"] }
+
 # Only init_runtime() on Android uses it, behind #[cfg(target_os = "android")].
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "io-util"] }
 # A throwaway certificate for the loopback TLS handshake tests (src/tls.rs).
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
