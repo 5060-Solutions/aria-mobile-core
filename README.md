@@ -4,7 +4,7 @@
 
 **Aria Mobile Core** runs calls for [Aria on iPhone][ios] and [Aria on Android][android]. Both apps share call state, codec negotiation, encryption and recovery when a phone changes networks. Swift and Kotlin handle the system call screen, audio routes and device permissions.
 
-[Quick start](#quick-start) · [Call progress](#call-progress) · [Swift and Kotlin](#swift-and-kotlin) · [Media](#media) · [Build for phones](#build-for-phones) · [Integration guide](docs/integration.md)
+[Quick start](#quick-start) · [Call progress](#call-progress) · [Swift and Kotlin](#swift-and-kotlin) · [Media](#media) · [Video](docs/video.md) · [Build for phones](#build-for-phones) · [Integration guide](docs/integration.md)
 
 ## Quick start
 
@@ -75,10 +75,10 @@ Allocate the ID before scheduling the worker. Call `engine.hangup` with that ID 
 | [Push gateway][gateway] | Authenticated signaling, SIP transactions and incoming push notifications |
 | [rtp-engine 0.2.4][rtp] | Codecs, RTP packets, STUN and SRTP used by the Rust media session |
 
-Audio flows between the phone and the negotiated endpoint, often a PBX relay. The HTTP gateway carries signaling. The core offers Opus, PCMU, PCMA and G.729, and negotiates telephone events for DTMF. The mobile build uses platform audio devices. Video packet support in the engine is separate from camera access in the apps.
+Audio flows between the phone and the negotiated endpoint, often a PBX relay. The HTTP gateway carries signaling. The core offers Opus, PCMU, PCMA, G.722 and G.729, and negotiates telephone events for DTMF. The mobile build uses platform audio devices. For [one-to-one video](docs/video.md), the core negotiates H.264 or VP8 and moves compressed pictures over a separate RTP/RTCP pair. The phone app owns camera permission, explicit sharing, the encoder and the display.
 
 - **Encryption** — Use `CallInfo.encrypted` for the negotiated audio state. Plain RTP is possible. [Show it clearly](docs/integration.md#media-encryption).
-- **Network changes** — Move the call from Wi-Fi to cellular with a new media address. [Follow the rebind sequence](docs/integration.md#network-changes).
+- **Audio processing** — Attach an optional [per-call PCM filter](docs/integration.md#optional-pcm-filters) to either direction in a Rust host. The platform retains control of the audio devices.\n- **Network changes** — Move the call from Wi-Fi to cellular with a new media address. [Follow the rebind sequence](docs/integration.md#network-changes).
 - **Call quality** — Read jitter, loss, recent packet timing and audio gaps with [`call_stats`](docs/integration.md#call-stats).
 - **Call control** — [Pull a call onto this phone](docs/integration.md#move-a-call-between-devices), [transfer it](docs/integration.md#attended-transfer) or [accept an incoming push](docs/integration.md#incoming-via-push).
 

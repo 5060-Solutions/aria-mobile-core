@@ -72,7 +72,7 @@ The API is defined in `src/aria_mobile.udl`. Key types:
 - `MobileEventHandler` -- callback interface for registration/call/media events
 - `DeviceRegistration` / `SipCredentials` -- device + SIP account setup
 - `CallInfo` / `CallState` -- active call state
-- `AudioCodec` -- codec selection (PCMU, PCMA, Opus, G.729)
+- `AudioCodec` -- codec selection (PCMU, PCMA, Opus, G.729, G.722)
 
 ## Gateway authentication
 
@@ -147,7 +147,52 @@ Push stays the incoming path in every case. The gateway keeps the SIP registrati
 
 A live call whose audio stops arriving is *recovering*: after `notify_network_change` moves an unheld call's media, or when an unheld connected call has heard nothing for 3 s (longer than the status poll, so a call that ended is reported ended rather than reconnecting) (counting starts at its first packet, and afresh when it comes off hold). `on_media_recovering(call_id, true)` fires once; show "Reconnecting..." on the call. Meanwhile the core plays a soft beep on the speaker only (440 Hz, 120 ms, once a second, about -24 dBFS): it is never sent to the far end and never in a recording, and it does not play while the call is held or in a conference. The first authenticated packet ends it with `on_media_recovering(call_id, false)`, and, when a network change started it, plays the handoff chirp once (two short rising tones, about 300 ms, speaker only); putting the call on hold ends it too, without the chirp. A call that ends while recovering gets no `false`: its `Ended` closes it.
 
-`CallInfo.codec` carries the negotiated codec's SDP name (`PCMU`, `PCMA`, `opus`, `G729`) once the call has media.
+`CallInfo.codec` carries the negotiated codec's SDP name (`PCMU`, `PCMA`, `opus`, `G729`, `G722`) once the call has media. Add `G722` to the preferred codecs to enable wideband G.722. Its static payload type is 9. Timestamps, telephone events and jitter use 8 kHz while audio callbacks and recordings use 16 kHz (320 samples per 20 ms frame).
+
+## Optional PCM filters
+
+A Rust host can attach one microphone processor, one speaker processor, or
+both to a connected one-to-one call. The interface lives entirely inside
+the native library. A standard Swift or Kotlin build adds no filter,
+model files, network requests or extra buffering.
+
+```rust
+use aria_mobile_core::{AriaMobileEngine, AudioFilterHandle, PcmFilter};
+
+fn install(
+    engine: &AriaMobileEngine,
+    call: &str,
+    prepare: impl FnOnce() -> Box<dyn PcmFilter>,
+) -> Option<AudioFilterHandle> {
+    let target = engine.audio_filter_target(call)?;
+    let capture = prepare();
+    target.attach(Some(capture), None)
+}
+```
+
+1. Obtain the target before doing slow setup. It belongs to this media
+   session and becomes unusable when the call ends. Audio flows normally
+   while the host prepares the processors. A second owner is refused.
+2. Keep the returned handle on a control thread. Drop it there to detach
+   and destroy both processors. `ended()` tells the owner when the core
+   has stopped the session. Release the handle even after hangup.
+3. Implement `process` and `reset` without waiting, allocating, loading
+   models, logging, or calling back into the engine. Busy slots pass the
+   original frame through. Expensive DSP should use bounded queues and a
+   time-aligned fallback. The host owns the processing delay.
+
+The microphone receives mono `i16` PCM after platform capture, before
+encoding. The speaker receives decoded PCM before playback. The rates
+are 8 kHz for G.711 and G.729, 16 kHz for G.722 and 48 kHz for Opus.
+Check the actual slice length. G.722 has a separate 8 kHz RTP clock.
+Recording and transcription, when separately enabled, see the processed
+signal. The recording consent tone is mixed afterwards on the transmit path.
+
+Early media and conference mixes bypass the filters. Mute resets capture.
+Hold, resume, conference transitions and media changes invalidate delayed
+audio. After a discontinuity or a gap over 120 ms, `reset` runs before the
+next input. A microphone read begun before enabling cannot feed the new
+processor. In-flight output is discarded when its generation changes.
 
 ## Call stats
 
@@ -382,7 +427,7 @@ Apps can be fully event-driven: install a `MobileEventHandler` with `set_event_h
 
 `conference_split()` ends the mixing and keeps both calls. The most recently created call stays (or becomes) `Connected`, and the other goes `OnHold`. Both are reported with `in_conference` false, the held one first. It throws `InvalidState` when there is no conference. Mixing a conference into the AI tap works per call: each call's tap gets its own far end, and the microphone goes to `call_a`'s.
 
-**Recording.** `start_recording(call_id, path)` records a connected call (held or not) to a new WAV file at `path`, replacing any file there: 16-bit PCM, mono, at the call's codec rate (8000 Hz for G.711 and G.729, 48000 Hz for Opus). Each 20 ms frame is what was sent to the far end (the microphone, plus the other far end in a conference) mixed with what the far end said, clamped, so a recording of either conferenced call holds all three parties. Held time is silence, and muted time has only the far end, as on the wire. It throws `InvalidState` for an unknown or ringing call or one already being recorded, and `MediaError` if the file cannot be created. `stop_recording(call_id)` finishes the file (final RIFF and data sizes in the header) and returns its path. It throws `InvalidState` if the call is not being recorded, and `MediaError` if a write failed (the file holds what was written before the failure). `is_recording(call_id)` says whether a call is being recorded. A recording stops by itself when its call ends, for any reason, and the file is finished before `Ended` is delivered. Telling the other parties that the call is recorded, where the law requires it, is up to the app. `start_recording_with_consent_tone(call_id, path, repeat_secs)` helps with that: it records the same way and also plays a short beep to the far end (1400 Hz, 200 ms, about -15 dBFS, as the desktop's), once when the recording starts if `repeat_secs` is 0, or that often (at least every 5 s) until `stop_recording` or the end of the call. The beep is mixed into the audio that is sent, so it is in the recording, plays through mute and hold, and is not played on the local speaker.
+**Recording.** `start_recording(call_id, path)` records a connected call (held or not) to a new WAV file at `path`, replacing any file there: 16-bit PCM, mono, at the call's codec rate (8000 Hz for G.711 and G.729, 16000 Hz for G.722, 48000 Hz for Opus). Each 20 ms frame is what was sent to the far end (the microphone, plus the other far end in a conference) mixed with what the far end said, clamped, so a recording of either conferenced call holds all three parties. Held time is silence, and muted time has only the far end, as on the wire. It throws `InvalidState` for an unknown or ringing call or one already being recorded, and `MediaError` if the file cannot be created. `stop_recording(call_id)` finishes the file (final RIFF and data sizes in the header) and returns its path. It throws `InvalidState` if the call is not being recorded, and `MediaError` if a write failed (the file holds what was written before the failure). `is_recording(call_id)` says whether a call is being recorded. A recording stops by itself when its call ends, for any reason, and the file is finished before `Ended` is delivered. Telling the other parties that the call is recorded, where the law requires it, is up to the app. `start_recording_with_consent_tone(call_id, path, repeat_secs)` helps with that: it records the same way and also plays a short beep to the far end (1400 Hz, 200 ms, about -15 dBFS, as the desktop's), once when the recording starts if `repeat_secs` is 0, or that often (at least every 5 s) until `stop_recording` or the end of the call. The beep is mixed into the audio that is sent, so it is in the recording, plays through mute and hold, and is not played on the local speaker.
 
 **Emergency numbers.** `is_emergency_number(dial)` is true for 911, 112, 999 and 000 (the desktop list) after trimming, removing a `sip:`, `sips:` or `tel:` prefix and anything from `@` or `;` on, and removing spaces and dashes. `"9-1-1"` and `"sip:911@pbx"` match. `"+1911"` and `"9111"` do not. Apps must never place these through the gateway: hand them to the native dialer (`tel:`), which can reach the local emergency service with location.
 

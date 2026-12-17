@@ -162,7 +162,7 @@ pub enum HeartbeatOutcome {
 pub(crate) enum CallProgress {
     Ringing,
     Early(String),
-    Redial,
+    Redial { plain: bool },
 }
 
 #[derive(Deserialize)]
