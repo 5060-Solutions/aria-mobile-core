@@ -354,7 +354,7 @@ impl Instance {
         *self.0.status.lock().unwrap() = Some(status);
     }
 
-    /// The status polls that are not hangups or anything else.
+    /// How many hangups of `token`'s call this instance has been sent.
     fn hangups(&self, token: &str) -> usize {
         self.count("POST", &format!("/v1/calls/{token}/hangup"))
     }
@@ -2093,4 +2093,20 @@ fn status_polls_are_given_five_and_twelve_seconds() {
     let timeouts = gateway_client::StatusTimeouts::default();
     assert_eq!(timeouts.connected, Duration::from_secs(5));
     assert_eq!(timeouts.other, Duration::from_secs(12));
+}
+
+/// A 401 is the instance answering: what it did not answer before it no
+/// longer counts towards losing it.
+#[test]
+fn a_401_restarts_the_unreachable_clock() {
+    let c = live_call(false);
+    c.gw2.kill();
+    c.quiet();
+    c.gw1.says("drop");
+    std::thread::sleep(Duration::from_millis(2000));
+    c.gw1.says("http401");
+    c.gw1.wait_for_polls(2);
+    c.gw1.says("drop");
+    std::thread::sleep(Duration::from_millis(2000));
+    c.assert_up("unreachable for less than the limit since it answered");
 }
