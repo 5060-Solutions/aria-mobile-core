@@ -482,7 +482,9 @@ callback interface MobileEventHandler {
     /// Currently fired with context `"hangup"` when the gateway did not
     /// confirm hanging up a call even after one retry (for example a 404
     /// because it does not know the call): the call has ended here, but the
-    /// other party may still be connected. `message` names the call_id.
+    /// other party may still be connected. `message` names the call_id. An
+    /// unreachable gateway is still tried again afterwards, without a
+    /// further report. Not fired for a call the core ended by itself.
     void on_error(string context, string message);
 
     /// Called when background work (call-status polls, the caller-cancel
@@ -678,7 +680,10 @@ interface AriaMobileEngine {
     /// ending the call locally, only when there is no gateway token at all,
     /// in which case nothing is sent. Background failures are reported later:
     /// a rejected token through `on_auth_required`, and a hangup the gateway
-    /// did not confirm (after one retry) through `on_error`.
+    /// did not confirm (after one retry) through `on_error`. The request is
+    /// then tried again for up to 10 minutes, sooner after
+    /// `notify_network_change` or `set_gateway_token`; after a rejected
+    /// token it waits for a new one.
     [Throws=MobileError]
     void hangup(string call_id);
 
