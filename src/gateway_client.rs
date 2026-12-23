@@ -104,6 +104,7 @@ pub struct GatewayClient {
     /// them.
     media_update: RwLock<MediaUpdateTiming>,
     hangup_retry: RwLock<HangupRetry>,
+    status_timeouts: RwLock<StatusTimeouts>,
 }
 
 /// How `update_media` fails fast and retries; see [`GatewayClient::update_media`].
@@ -691,10 +692,26 @@ const MAKE_CALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// call has already ended locally, so it must not hang around.
 pub const HANGUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a call status poll may take. Short, so that a gateway whose
-/// packets vanish is noticed, and a call it can no longer report on is judged
-/// by its media, within seconds.
-const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a call status poll may take.
+#[derive(Debug, Clone, Copy)]
+pub struct StatusTimeouts {
+    /// The watch on a connected call. Short, so that a gateway whose packets
+    /// vanish is noticed, and a call it can no longer report on is judged by
+    /// its media, within seconds.
+    pub connected: Duration,
+    /// Every other poll (a ringing call, a transfer), which has no media to
+    /// judge by and only loses by giving up on a slow answer.
+    pub other: Duration,
+}
+
+impl Default for StatusTimeouts {
+    fn default() -> Self {
+        Self {
+            connected: Duration::from_secs(5),
+            other: Duration::from_secs(12),
+        }
+    }
+}
 
 /// How a hangup that could not reach its gateway is tried again: after
 /// `first`, doubling to `max`, until `give_up` has passed. The PBX does not
@@ -732,6 +749,7 @@ impl GatewayClient {
             registered: RwLock::new(None),
             media_update: RwLock::new(MediaUpdateTiming::default()),
             hangup_retry: RwLock::new(HangupRetry::default()),
+            status_timeouts: RwLock::new(StatusTimeouts::default()),
         }
     }
 
@@ -768,6 +786,19 @@ impl GatewayClient {
             }
         }
         log::info!("Gateway connections reset after a network change");
+    }
+
+    pub fn status_timeouts(&self) -> StatusTimeouts {
+        *self
+            .status_timeouts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Shorten the status poll timeouts (tests).
+    #[cfg(test)]
+    pub fn set_status_timeouts(&self, timeouts: StatusTimeouts) {
+        *self.status_timeouts.write().unwrap() = timeouts;
     }
 
     pub fn hangup_retry(&self) -> HangupRetry {
@@ -1344,7 +1375,11 @@ impl GatewayClient {
         call_token: &str,
     ) -> Option<CallStatusResponse> {
         for route in self.routes() {
-            match self.get_call_status(&route, token, call_token).await {
+            let timeout = self.status_timeouts().other;
+            match self
+                .get_call_status(&route, token, call_token, timeout)
+                .await
+            {
                 Ok(status) if status.status == "ended" => return Some(status),
                 Ok(_) => {}
                 Err(e) => log::info!("Status of a call with no offer: {} ({e})", route.target),
@@ -1607,20 +1642,28 @@ impl GatewayClient {
     }
 
     /// Poll the status of a call. Returns "active", "ended", "cancelled", etc.
+    ///
+    /// A 5xx is `NetworkError`, like no answer at all: a proxy stands in
+    /// front of the gateway and answers 502 or 503 for one that is down.
     pub async fn get_call_status(
         &self,
         route: &Route,
         token: &str,
         call_token: &str,
+        timeout: Duration,
     ) -> Result<CallStatusResponse, MobileError> {
         let resp = route
             .client()
             .get(route.url(&format!("/v1/calls/{call_token}/status")))
-            .timeout(STATUS_TIMEOUT)
+            .timeout(timeout)
             .bearer_auth(token)
             .send()
             .await?;
 
+        if resp.status().is_server_error() {
+            log::debug!("Call status: HTTP {}", resp.status());
+            return Err(MobileError::NetworkError);
+        }
         if !resp.status().is_success() {
             return Err(status_error(
                 resp.status(),
