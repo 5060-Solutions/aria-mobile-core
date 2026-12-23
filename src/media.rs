@@ -97,6 +97,9 @@ pub struct MobileMediaSession {
     /// retry, so silence was sent instead (see `capture_frame`).
     capture_fallbacks: Arc<AtomicU64>,
     packets_received: Arc<AtomicU64>,
+    /// When the far end's media was last accepted, and when the call was
+    /// last resumed; see [`Self::silent_for`].
+    liveness: Arc<Liveness>,
     bytes_sent: Arc<AtomicU64>,
     bytes_received: Arc<AtomicU64>,
     /// Receive-side loss and jitter, fed by the RX thread.
@@ -473,6 +476,7 @@ impl MobileMediaSession {
             packets_sent: Arc::new(AtomicU64::new(0)),
             capture_fallbacks: Arc::new(AtomicU64::new(0)),
             packets_received: Arc::new(AtomicU64::new(0)),
+            liveness: Arc::default(),
             bytes_sent: Arc::new(AtomicU64::new(0)),
             bytes_received: Arc::new(AtomicU64::new(0)),
             rx_quality: Arc::new(Mutex::new(crate::quality::RxQuality::new(
@@ -619,6 +623,7 @@ impl MobileMediaSession {
             let on_hold = self.on_hold.clone();
             let remote_addr = self.remote_addr.clone();
             let pkts_rx = self.packets_received.clone();
+            let liveness = Arc::clone(&self.liveness);
             let bytes_rx = self.bytes_received.clone();
             let rx_level = self.rx_level.clone();
             let rx_quality = self.rx_quality.clone();
@@ -734,12 +739,6 @@ impl MobileMediaSession {
                         pkts_rx.fetch_add(1, Ordering::Relaxed);
                         bytes_rx.fetch_add(len as u64, Ordering::Relaxed);
 
-                        if on_hold.load(Ordering::Relaxed) {
-                            // What goes unread while held is not loss.
-                            locked(&rx_quality).pause(std::time::Instant::now());
-                            continue;
-                        }
-
                         // Decrypt before parsing, when SRTP was negotiated.
                         //
                         // A packet that fails to authenticate is dropped, not
@@ -760,13 +759,24 @@ impl MobileMediaSession {
                                 None => &buf[..len],
                             }
                         };
+                        // Parse RTP header
+                        let header = rtp_engine::rtp::RtpView::parse(payload_bytes);
+                        // The far end is there, held or not: a held call
+                        // still says whether the call is alive.
+                        if header.is_some() {
+                            liveness.heard();
+                        }
+
+                        if on_hold.load(Ordering::Relaxed) {
+                            // What goes unread while held is not loss.
+                            locked(&rx_quality).pause(std::time::Instant::now());
+                            continue;
+                        }
                         // Authenticated audio from the peer: not recovering.
                         silence.heard(std::time::Instant::now());
 
-                        // Parse RTP header
-                        let header = match rtp_engine::rtp::RtpView::parse(payload_bytes) {
-                            Some(h) => h,
-                            None => continue,
+                        let Some(header) = header else {
+                            continue;
                         };
 
                         // Skip telephone-event packets: the types the SDP
@@ -1207,12 +1217,23 @@ impl MobileMediaSession {
         self.video.hold(on_hold);
         if self.on_hold.swap(on_hold, Ordering::AcqRel) != on_hold {
             self.filters.reset();
+            if !on_hold {
+                self.liveness.resumed();
+            }
         }
         if on_hold {
             // A held call does not own the speaker, and nothing counts as
             // missing audio while held.
             self.recovery.clear();
         }
+    }
+
+    /// How long the far end has sent nothing that was accepted (RTP that
+    /// parsed, and authenticated when the call is encrypted), counted from
+    /// the last resume if that is later: a far end that was quiet through a
+    /// hold gets the full time again. `None` when nothing has ever arrived.
+    pub fn silent_for(&self) -> Option<std::time::Duration> {
+        self.liveness.silent_for()
     }
 
     /// Tell `listener` when this call starts (`true`) and stops (`false`)
@@ -1939,6 +1960,33 @@ fn cue_clock_ms() -> u64 {
 fn mix_into(pcm: &mut [i16], cue: &[i16]) {
     for (s, c) in pcm.iter_mut().zip(cue) {
         *s = s.saturating_add(*c);
+    }
+}
+
+/// When a call's far end was last heard, in ms of [`cue_clock_ms`] (0 for
+/// never).
+#[derive(Default)]
+struct Liveness {
+    heard_at: AtomicU64,
+    resumed_at: AtomicU64,
+}
+
+impl Liveness {
+    fn heard(&self) {
+        self.heard_at
+            .store(cue_clock_ms().max(1), Ordering::Relaxed);
+    }
+
+    fn resumed(&self) {
+        self.resumed_at.store(cue_clock_ms(), Ordering::Relaxed);
+    }
+
+    fn silent_for(&self) -> Option<std::time::Duration> {
+        let heard = self.heard_at.load(Ordering::Relaxed);
+        (heard != 0).then(|| {
+            let since = heard.max(self.resumed_at.load(Ordering::Relaxed));
+            std::time::Duration::from_millis(cue_clock_ms().saturating_sub(since))
+        })
     }
 }
 

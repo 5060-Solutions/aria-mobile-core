@@ -202,6 +202,41 @@ const INSTANCE_LOST_AFTER: Duration = Duration::from_secs(15);
 /// ...or after this long whatever else answers.
 const INSTANCE_LOST_ALONE_AFTER: Duration = Duration::from_secs(60);
 
+/// A live call that the gateway can no longer speak for (its instance is
+/// lost, or it answers `unknown`) is still up while the far end's media
+/// arrives, and ends once none has for this long: a hangup the gateway cannot
+/// report shows only as the media stopping. The PBX relay only forwards what
+/// a party sends, so this has to outlast a gap in a live call: a network
+/// change, or a far end that suppresses silence.
+const MEDIA_SILENCE_LIMIT: Duration = Duration::from_secs(15);
+/// The same for a call held here, whose user is not listening for it: as
+/// long as the PBX relay waits before it gives a session up.
+const HELD_MEDIA_SILENCE_LIMIT: Duration = Duration::from_secs(120);
+
+/// The status a poll makes up for a call whose instance is lost; the gateway
+/// never sends it.
+const INSTANCE_LOST: &str = "instance_lost";
+
+/// Whether the far end of `call_id` has been heard recently enough for the
+/// call to be up whatever the gateway says, with `limits` for a call that is
+/// not held and one that is. A call that never received media has not.
+fn media_alive(calls: &CallMap, call_id: &str, limits: (Duration, Duration)) -> bool {
+    let calls = calls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    calls.get(call_id).is_some_and(|call| {
+        let limit = if call.info.on_hold {
+            limits.1
+        } else {
+            limits.0
+        };
+        call.media
+            .as_ref()
+            .and_then(media::MobileMediaSession::silent_for)
+            .is_some_and(|silent| silent < limit)
+    })
+}
+
 /// Tell the app that background work had the gateway token of `generation`
 /// rejected, unless it has already been told about this token.
 fn report_auth_rejected(auth: &auth::GatewayAuth, events: &Dispatcher, generation: u64) {
@@ -322,6 +357,10 @@ fn stop_call(call: &mut ActiveCallState) {
 /// far end may still be connected. If the retry fails too, the app is told
 /// through `on_error`, since nothing else would notice. A rejected token is
 /// reported through `on_auth_required`.
+///
+/// Unless the gateway said it does not know the call, the hangup is then
+/// tried again with backoff (see [`gateway_client::HangupRetry`]), so that a
+/// gateway that comes back ends the call at the PBX.
 async fn hang_up_at_gateway(
     gateway: &gateway_client::GatewayClient,
     auth: &auth::GatewayAuth,
@@ -348,6 +387,7 @@ async fn hang_up_at_gateway(
             }
         }
     }
+    let unknown = matches!(last, MobileError::InvalidState);
     let why = match last {
         MobileError::InvalidState => "the gateway does not know the call".to_string(),
         other => other.to_string(),
@@ -359,6 +399,31 @@ async fn hang_up_at_gateway(
              The other party may still be connected."
         ),
     );
+    if unknown {
+        return;
+    }
+
+    let retry = gateway.hangup_retry();
+    let started = Instant::now();
+    let mut delay = retry.first;
+    while started.elapsed() < retry.give_up {
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(retry.max);
+        let (token, generation) = auth.snapshot();
+        match gateway.hangup_call(route, &token, call_token).await {
+            Ok(()) => {
+                log::info!("Call {call_id} hung up at the gateway on a later try");
+                return;
+            }
+            Err(MobileError::InvalidState) => return,
+            // A later token may do.
+            Err(MobileError::AuthenticationError) => {
+                report_auth_rejected(auth, events, generation);
+            }
+            Err(e) => log::debug!("Hangup of {call_id} still failing: {e}"),
+        }
+    }
+    log::warn!("Gave up hanging up {call_id} at the gateway");
 }
 
 /// Delays between cancel attempts that get 404 while `POST /v1/calls` is
@@ -666,6 +731,9 @@ pub struct AriaMobileEngine {
     /// (`INSTANCE_LOST_AFTER`, `INSTANCE_LOST_ALONE_AFTER`); fields so tests
     /// can shorten them.
     instance_lost_after: (Duration, Duration),
+    /// (`MEDIA_SILENCE_LIMIT`, `HELD_MEDIA_SILENCE_LIMIT`); a field so tests
+    /// can shorten them.
+    media_silence: (Duration, Duration),
     /// Finds the public IP (STUN); see [`StunProbe`].
     stun_probe: StunProbe,
     /// Leave a call's media alone on a network change that kept its path
@@ -919,6 +987,7 @@ impl AriaMobileEngine {
             registrar,
             rebind_stun_budget: REBIND_STUN_BUDGET,
             instance_lost_after: (INSTANCE_LOST_AFTER, INSTANCE_LOST_ALONE_AFTER),
+            media_silence: (MEDIA_SILENCE_LIMIT, HELD_MEDIA_SILENCE_LIMIT),
             stun_probe: Arc::new(|| Box::pin(media::stun_public_ip())),
             keep_unchanged_path: true,
             stun_hint: Arc::default(),
@@ -2712,7 +2781,12 @@ impl AriaMobileEngine {
                     }
                 };
                 let succeeded = transferred.iter().any(|t| *t);
-                if gone[i].is_gone(&status.status) {
+                // A gateway that merely forgot a call whose audio still
+                // arrives has not ended it: the wait goes on.
+                let forgotten = !succeeded
+                    && status.status == "unknown"
+                    && media_alive(&self.calls, call_id, self.media_silence);
+                if gone[i].is_gone(&status.status) && !forgotten {
                     // The call is over at the gateway. Whoever removes it
                     // from the map (this, the status poll, or a hangup)
                     // reports `Ended`, once. After another call of the
@@ -3121,9 +3195,10 @@ impl AriaMobileEngine {
     /// With `watch_instance`, an instance that stops answering is treated as
     /// gone: once it has been unreachable for [`INSTANCE_LOST_AFTER`] while
     /// another instance answers (or [`INSTANCE_LOST_ALONE_AFTER`] in any
-    /// case), `on_status` gets `ended` with reason `gateway_lost`. A phone
-    /// that is itself offline reaches no instance, so a short outage or a
-    /// network handover does not end the call.
+    /// case), `on_status` gets [`INSTANCE_LOST`] with reason `gateway_lost`,
+    /// on every poll until it answers again. A phone that is itself offline
+    /// reaches no instance, so a short outage or a network handover does not
+    /// end the call.
     fn spawn_status_poll(
         &self,
         route: Route,
@@ -3169,15 +3244,14 @@ impl AriaMobileEngine {
                         if down >= lost_alone_after
                             || (down >= lost_after && gateway.another_instance_up(&route).await)
                         {
-                            log::warn!(
-                                "Gateway instance {} holding {} has been unreachable for {:?}; \
-                                 ending the call",
+                            log::debug!(
+                                "Gateway instance {} holding {} has been unreachable for {:?}",
                                 route.target(),
                                 call_token,
                                 down
                             );
                             Ok(CallStatusResponse {
-                                status: "ended".into(),
+                                status: INSTANCE_LOST.into(),
                                 reason: Some("gateway_lost".into()),
                                 transfer: None,
                                 transfer_code: None,
@@ -3241,6 +3315,10 @@ impl AriaMobileEngine {
     /// When the gateway reports the call gone, the poll thread tears the call
     /// down and emits `Ended` itself, so apps learn of a remote hangup through
     /// `on_call_state_changed` without polling `check_remote_hangup`.
+    ///
+    /// Only `ended` is the gateway saying the call is over. When its instance
+    /// is lost, or it says `unknown`, the call stays up while the far end's
+    /// media arrives ([`media_alive`]) and polling goes on.
     fn start_call_status_poll(
         &self,
         call_id: String,
@@ -3252,9 +3330,24 @@ impl AriaMobileEngine {
         let handler = Arc::clone(&self.events);
         let remote_ended = Arc::clone(&self.remote_ended);
         let mut gone = GoneDetector::default();
+        let media_silence = self.media_silence;
+        let mut kept = false;
 
         self.spawn_status_poll(route, call_token, stop, None, true, move |status| {
-            if !gone.is_gone(&status.status) {
+            if status.status != INSTANCE_LOST && !gone.is_gone(&status.status) {
+                // An `unknown` short of the three says nothing either way.
+                kept &= status.status == "unknown";
+                return PollAction::Continue;
+            }
+            if status.status != "ended" && media_alive(&calls, &call_id, media_silence) {
+                if !kept {
+                    log::warn!(
+                        "The gateway cannot speak for {call_id} ({}), but its audio still \
+                         arrives; keeping it up",
+                        status.status
+                    );
+                    kept = true;
+                }
                 return PollAction::Continue;
             }
             log::info!(
@@ -5046,6 +5139,30 @@ mod tests {
         assert!(message.contains("may still be connected"), "{message}");
         assert_eq!(recorder.states().len(), 1);
         assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_hangup_that_cannot_be_delivered_is_given_up() {
+        // The connection is dropped without an answer.
+        let gw = MockGateway::start(|_| (0, String::new()));
+        let (engine, recorder) = engine(&gw.base_url);
+        engine
+            .gateway
+            .set_hangup_retry(gateway_client::HangupRetry {
+                first: Duration::from_millis(20),
+                max: Duration::from_millis(40),
+                give_up: Duration::from_millis(300),
+            });
+        insert_call(&engine, "c1", "tok");
+
+        engine.hangup("c1".into()).unwrap();
+
+        assert!(eventually(|| count(&gw, "/v1/calls/tok/hangup") >= 4));
+        std::thread::sleep(Duration::from_millis(600));
+        let sent = count(&gw, "/v1/calls/tok/hangup");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(count(&gw, "/v1/calls/tok/hangup"), sent);
+        assert_eq!(recorder.errors().len(), 1);
     }
 
     #[test]
