@@ -103,6 +103,8 @@ pub struct GatewayClient {
     /// Timeouts and retries of `update_media`; a field so tests can shorten
     /// them.
     media_update: RwLock<MediaUpdateTiming>,
+    hangup_retry: RwLock<HangupRetry>,
+    status_timeouts: RwLock<StatusTimeouts>,
 }
 
 /// How `update_media` fails fast and retries; see [`GatewayClient::update_media`].
@@ -690,6 +692,47 @@ const MAKE_CALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// call has already ended locally, so it must not hang around.
 pub const HANGUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a call status poll may take.
+#[derive(Debug, Clone, Copy)]
+pub struct StatusTimeouts {
+    /// The watch on a connected call. Short, so that a gateway whose packets
+    /// vanish is noticed, and a call it can no longer report on is judged by
+    /// its media, within seconds.
+    pub connected: Duration,
+    /// Every other poll (a ringing call, a transfer), which has no media to
+    /// judge by and only loses by giving up on a slow answer.
+    pub other: Duration,
+}
+
+impl Default for StatusTimeouts {
+    fn default() -> Self {
+        Self {
+            connected: Duration::from_secs(5),
+            other: Duration::from_secs(12),
+        }
+    }
+}
+
+/// How a hangup that could not reach its gateway is tried again: after
+/// `first`, doubling to `max`, until `give_up` has passed. The PBX does not
+/// end a call by itself while the other party stays on the line.
+#[derive(Debug, Clone, Copy)]
+pub struct HangupRetry {
+    pub first: Duration,
+    pub max: Duration,
+    pub give_up: Duration,
+}
+
+impl Default for HangupRetry {
+    fn default() -> Self {
+        Self {
+            first: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+            give_up: Duration::from_secs(600),
+        }
+    }
+}
+
 /// A heartbeat that is not answered by now means the path is dead (a
 /// half-open socket after a network change): fail it and try elsewhere.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -705,6 +748,8 @@ impl GatewayClient {
             resolved_targets: RwLock::new(Vec::new()),
             registered: RwLock::new(None),
             media_update: RwLock::new(MediaUpdateTiming::default()),
+            hangup_retry: RwLock::new(HangupRetry::default()),
+            status_timeouts: RwLock::new(StatusTimeouts::default()),
         }
     }
 
@@ -741,6 +786,32 @@ impl GatewayClient {
             }
         }
         log::info!("Gateway connections reset after a network change");
+    }
+
+    pub fn status_timeouts(&self) -> StatusTimeouts {
+        *self
+            .status_timeouts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Shorten the status poll timeouts (tests).
+    #[cfg(test)]
+    pub fn set_status_timeouts(&self, timeouts: StatusTimeouts) {
+        *self.status_timeouts.write().unwrap() = timeouts;
+    }
+
+    pub fn hangup_retry(&self) -> HangupRetry {
+        *self
+            .hangup_retry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Shorten the hangup retries (tests).
+    #[cfg(test)]
+    pub fn set_hangup_retry(&self, retry: HangupRetry) {
+        *self.hangup_retry.write().unwrap() = retry;
     }
 
     /// Shorten `update_media`'s timeouts and backoff (tests).
@@ -1304,7 +1375,11 @@ impl GatewayClient {
         call_token: &str,
     ) -> Option<CallStatusResponse> {
         for route in self.routes() {
-            match self.get_call_status(&route, token, call_token).await {
+            let timeout = self.status_timeouts().other;
+            match self
+                .get_call_status(&route, token, call_token, timeout)
+                .await
+            {
                 Ok(status) if status.status == "ended" => return Some(status),
                 Ok(_) => {}
                 Err(e) => log::info!("Status of a call with no offer: {} ({e})", route.target),
@@ -1567,19 +1642,28 @@ impl GatewayClient {
     }
 
     /// Poll the status of a call. Returns "active", "ended", "cancelled", etc.
+    ///
+    /// A 5xx is `NetworkError`, like no answer at all: a proxy stands in
+    /// front of the gateway and answers 502 or 503 for one that is down.
     pub async fn get_call_status(
         &self,
         route: &Route,
         token: &str,
         call_token: &str,
+        timeout: Duration,
     ) -> Result<CallStatusResponse, MobileError> {
         let resp = route
             .client()
             .get(route.url(&format!("/v1/calls/{call_token}/status")))
+            .timeout(timeout)
             .bearer_auth(token)
             .send()
             .await?;
 
+        if resp.status().is_server_error() {
+            log::debug!("Call status: HTTP {}", resp.status());
+            return Err(MobileError::NetworkError);
+        }
         if !resp.status().is_success() {
             return Err(status_error(
                 resp.status(),

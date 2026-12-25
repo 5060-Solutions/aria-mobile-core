@@ -38,6 +38,10 @@ struct Relay {
     srtp: Arc<Mutex<RelaySrtp>>,
     /// Packets from the signalled address that failed to authenticate.
     undecryptable: Arc<AtomicU64>,
+    /// Send nothing: the far end hung up, or says nothing.
+    quiet: AtomicBool,
+    /// Send without SRTP although the call negotiated it.
+    unsealed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -75,6 +79,8 @@ impl Relay {
             stop: Arc::default(),
             srtp: Arc::default(),
             undecryptable: Arc::default(),
+            quiet: AtomicBool::default(),
+            unsealed: AtomicBool::default(),
         });
         let weak = Arc::downgrade(&relay);
         std::thread::spawn(move || {
@@ -105,7 +111,7 @@ impl Relay {
                 if Instant::now() >= next_send {
                     next_send += Duration::from_millis(20);
                     let to = *r.signaled.lock().unwrap();
-                    if let Some(to) = to {
+                    if let Some(to) = to.filter(|_| !r.quiet.load(Ordering::Relaxed)) {
                         let payload = &payloads[usize::from(seq.wrapping_sub(1)) % payloads.len()];
                         let mut packet = Vec::with_capacity(12 + payload.len() + 10);
                         packet.extend_from_slice(&[0x80, codec.payload_type()]);
@@ -114,7 +120,8 @@ impl Relay {
                         packet.extend_from_slice(&0x5eed_u32.to_be_bytes());
                         packet.extend_from_slice(payload);
                         timestamp = timestamp.wrapping_add(codec.clock_rate() / 50);
-                        if let Some(ctx) = r.srtp.lock().unwrap().out.as_mut() {
+                        let sealed = !r.unsealed.load(Ordering::Relaxed);
+                        if let Some(ctx) = r.srtp.lock().unwrap().out.as_mut().filter(|_| sealed) {
                             packet = ctx.protect_rtp(&packet).unwrap();
                         }
                         let _ = r.socket.send_to(&packet, to);
@@ -259,6 +266,10 @@ struct InstanceState {
     refuse_savp: Mutex<Option<String>>,
     refuse_video: AtomicBool,
     video: video::VideoSlot,
+    /// What a status poll answers instead of `active`.
+    status: Mutex<Option<&'static str>>,
+    /// Run when `/health` is asked.
+    on_health: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 /// One gateway instance on loopback.
@@ -291,6 +302,8 @@ impl Instance {
             refuse_savp: Mutex::new(None),
             refuse_video: AtomicBool::new(false),
             video: video::VideoSlot::default(),
+            status: Mutex::default(),
+            on_health: Mutex::default(),
         });
         Self::serve(Arc::clone(&state), listener);
         Self(state)
@@ -334,6 +347,24 @@ impl Instance {
         };
         self.0.alive.store(true, Ordering::SeqCst);
         Self::serve(Arc::clone(&self.0), listener);
+    }
+
+    /// Answer status polls with `status` from now on.
+    fn says(&self, status: &'static str) {
+        *self.0.status.lock().unwrap() = Some(status);
+    }
+
+    /// How many hangups of `token`'s call this instance has been sent.
+    fn hangups(&self, token: &str) -> usize {
+        self.count("POST", &format!("/v1/calls/{token}/hangup"))
+    }
+
+    /// Wait for `n` more status polls.
+    fn wait_for_polls(&self, n: usize) {
+        let from = self.count("GET", "/v1/calls/");
+        wait_until("status polls", Duration::from_secs(5), || {
+            self.count("GET", "/v1/calls/") >= from + n
+        });
     }
 
     fn count(&self, method: &str, prefix: &str) -> usize {
@@ -398,6 +429,10 @@ fn handle(state: &InstanceState, mut stream: std::net::TcpStream) {
         body: body.clone(),
     });
     let (status, json) = respond(state, &method, &path, &body);
+    // Status 0: the connection is dropped without an answer.
+    if status == 0 {
+        return;
+    }
     let resp = format!(
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{json}",
@@ -414,7 +449,12 @@ fn respond(state: &InstanceState, method: &str, path: &str, body: &str) -> (u16,
     let relay = state.relay.lock().unwrap().clone();
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method, segs.as_slice()) {
-        ("GET", ["health"]) => (200, "\"ok\"".into()),
+        ("GET", ["health"]) => {
+            if let Some(then) = state.on_health.lock().unwrap().as_ref() {
+                then();
+            }
+            (200, "\"ok\"".into())
+        }
         ("POST", ["v1", "devices"]) => {
             let n = state.next.fetch_add(1, Ordering::Relaxed);
             let id = format!("{}-dev{n}", state.name);
@@ -508,7 +548,24 @@ fn respond(state: &InstanceState, method: &str, path: &str, body: &str) -> (u16,
             });
             (200, answer.to_string())
         }
-        ("GET", ["v1", "calls", _, "status"]) => (200, r#"{"status":"active"}"#.into()),
+        ("GET", ["v1", "calls", _, "status"]) => {
+            let status = state.status.lock().unwrap().unwrap_or("active");
+            match status {
+                "drop" => (0, String::new()),
+                // Slower than the connected watch waits, in these tests.
+                "slow_ended" => {
+                    std::thread::sleep(Duration::from_millis(600));
+                    (200, r#"{"status":"ended"}"#.into())
+                }
+                "hang" => {
+                    std::thread::sleep(Duration::from_secs(30));
+                    (0, String::new())
+                }
+                "http401" => (401, String::new()),
+                "http502" => (502, String::new()),
+                _ => (200, format!(r#"{{"status":"{status}"}}"#)),
+            }
+        }
         ("POST", ["v1", "calls", _, "media"]) => {
             let Some(relay) = relay else {
                 return (404, String::new());
@@ -569,6 +626,7 @@ struct App {
     auth_required: Arc<AtomicUsize>,
     calls: Arc<Mutex<Vec<CallInfo>>>,
     registration: Arc<Mutex<Vec<RegEvent>>>,
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl MobileEventHandler for App {
@@ -583,7 +641,9 @@ impl MobileEventHandler for App {
         self.calls.lock().unwrap().push(info);
     }
     fn on_media_stats(&self, _call_id: String, _stats: MediaStats) {}
-    fn on_error(&self, _context: String, _message: String) {}
+    fn on_error(&self, _context: String, message: String) {
+        self.errors.lock().unwrap().push(message);
+    }
     fn on_auth_required(&self) {
         self.auth_required.fetch_add(1, Ordering::SeqCst);
     }
@@ -645,6 +705,14 @@ fn engine(instances: &[&Instance]) -> (AriaMobileEngine, App, Arc<Speaker>) {
     // One machine's route never changes: move the media on every change.
     engine.keep_unchanged_path = false;
     engine.instance_lost_after = (Duration::from_millis(300), Duration::from_secs(3));
+    engine.media_silence = (ACTIVE_SILENCE, HELD_SILENCE);
+    engine
+        .gateway
+        .set_hangup_retry(gateway_client::HangupRetry {
+            first: Duration::from_millis(50),
+            max: Duration::from_millis(200),
+            give_up: Duration::from_secs(20),
+        });
     *engine.registrar.failback_timing.write().unwrap() = registration::FailbackTiming {
         first: Duration::from_millis(200),
         max: Duration::from_millis(400),
@@ -896,8 +964,8 @@ fn a_network_change_moves_the_registration_off_a_dead_instance() {
     );
 }
 
-/// A live call on an instance that dies ends once, `Failed`, when another
-/// instance shows the gateway side is what went away.
+/// A live call on an instance that dies, its audio with it, ends once,
+/// `Failed`, when another instance shows the gateway side is what went away.
 #[test]
 fn a_live_call_on_a_dead_instance_ends_cleanly_exactly_once() {
     let gw1 = Instance::start("gw1");
@@ -910,6 +978,7 @@ fn a_live_call_on_a_dead_instance_ends_cleanly_exactly_once() {
     assert_eq!(gw1.count("POST", "/v1/calls"), 1);
 
     gw1.kill();
+    relay.quiet.store(true, Ordering::Relaxed);
     wait_until("the call ended", Duration::from_secs(5), || {
         flush(&engine);
         !app.ended(&call_id).is_empty()
@@ -1533,4 +1602,511 @@ fn call_audio_filters_are_optional_and_bound_to_one_encrypted_session() {
     assert!(target.attach(Some(Box::new(Silence(tx))), None).is_none());
     assert!(engine.audio_filter_target(&id).is_none());
     assert_eq!(relay.undecryptable.load(Ordering::Relaxed), 0);
+}
+
+// ── A call whose gateway cannot speak for it ──────────────────────────────
+
+/// The media silence limits of the test engines.
+const ACTIVE_SILENCE: Duration = Duration::from_millis(800);
+const HELD_SILENCE: Duration = Duration::from_millis(2500);
+
+/// A connected call on the first of two instances, with audio arriving.
+struct LiveCall {
+    gw1: Instance,
+    gw2: Instance,
+    relay: Arc<Relay>,
+    engine: AriaMobileEngine,
+    app: App,
+    speaker: Arc<Speaker>,
+    id: String,
+}
+
+fn live_call(srtp: bool) -> LiveCall {
+    let gw1 = Instance::start("gw1");
+    let gw2 = Instance::start("gw2");
+    let relay = Relay::start();
+    relay.use_srtp(srtp);
+    gw1.with_relay(&relay);
+    let (engine, app, speaker) = engine(&[&gw1, &gw2]);
+    engine.register_device(registration()).unwrap();
+    let id = call(&engine);
+    wait_until("audio from the far end", Duration::from_secs(3), || {
+        speaker.loud_frames.load(Ordering::Relaxed) >= 10
+    });
+    LiveCall {
+        gw1,
+        gw2,
+        relay,
+        engine,
+        app,
+        speaker,
+        id,
+    }
+}
+
+impl LiveCall {
+    /// The call is up, and nothing has said it ended.
+    fn assert_up(&self, why: &str) {
+        flush(&self.engine);
+        assert!(self.app.ended(&self.id).is_empty(), "{why}");
+        assert!(
+            self.engine.calls.lock().unwrap().contains_key(&self.id),
+            "{why}"
+        );
+    }
+
+    /// The call ends, is reported once, and stays reported once.
+    fn assert_ends_once(&self, limit: Duration, reason: EndReason) {
+        wait_until("the call ends", limit, || {
+            flush(&self.engine);
+            !self.app.ended(&self.id).is_empty()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        flush(&self.engine);
+        let ended = self.app.ended(&self.id);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].end_reason, Some(reason));
+    }
+
+    fn quiet(&self) {
+        self.relay.quiet.store(true, Ordering::Relaxed);
+    }
+
+    fn token(&self) -> String {
+        self.engine.calls.lock().unwrap()[&self.id]
+            .call_token
+            .clone()
+            .unwrap()
+    }
+}
+
+/// Past both instance-lost thresholds of the test engines.
+const PAST_BOTH_LIMITS: Duration = Duration::from_millis(3800);
+
+#[test]
+fn a_lost_instance_does_not_end_a_call_whose_audio_still_arrives() {
+    let c = live_call(false);
+    c.gw1.kill();
+    std::thread::sleep(PAST_BOTH_LIMITS);
+    c.assert_up("audio is arriving");
+    let played = c.speaker.loud_frames.load(Ordering::Relaxed);
+    wait_until("audio still plays", Duration::from_secs(2), || {
+        c.speaker.loud_frames.load(Ordering::Relaxed) > played + 10
+    });
+
+    // The far end hangs up: only the media stopping says so.
+    c.quiet();
+    c.assert_ends_once(Duration::from_secs(4), EndReason::Failed);
+}
+
+#[test]
+fn a_lost_instance_ends_a_call_with_no_audio() {
+    let c = live_call(false);
+    c.quiet();
+    c.gw1.kill();
+    c.assert_ends_once(Duration::from_secs(4), EndReason::Failed);
+}
+
+#[test]
+fn a_gateway_that_forgot_the_call_does_not_end_it_while_audio_arrives() {
+    let c = live_call(false);
+    c.gw1.says("unknown");
+    c.gw1.wait_for_polls(8);
+    c.assert_up("audio is arriving");
+    c.quiet();
+    c.assert_ends_once(Duration::from_secs(4), EndReason::RemoteHangup);
+}
+
+#[test]
+fn an_instance_that_comes_back_ends_the_call_when_it_says_so() {
+    let c = live_call(false);
+    c.gw1.kill();
+    std::thread::sleep(PAST_BOTH_LIMITS);
+    c.gw1.revive();
+    c.gw1.wait_for_polls(3);
+    c.assert_up("the gateway answers for the call again");
+    // A short silence is nothing while the gateway speaks for the call.
+    c.quiet();
+    std::thread::sleep(ACTIVE_SILENCE * 2);
+    c.assert_up("the gateway says it is active");
+    c.relay.quiet.store(false, Ordering::Relaxed);
+    c.gw1.says("ended");
+    c.assert_ends_once(Duration::from_secs(3), EndReason::RemoteHangup);
+}
+
+/// Audio still arrives on a held call, encrypted, and counts although it is
+/// not played; a silent far end is given longer.
+#[test]
+fn a_held_call_is_judged_by_what_still_arrives_and_given_longer() {
+    let c = live_call(true);
+    c.engine.set_hold(c.id.clone(), true).unwrap();
+    c.gw1.kill();
+    std::thread::sleep(PAST_BOTH_LIMITS);
+    c.assert_up("audio is arriving on the held call");
+    c.quiet();
+    std::thread::sleep(ACTIVE_SILENCE * 2);
+    c.assert_up("a held call is given longer");
+    c.assert_ends_once(Duration::from_secs(5), EndReason::Failed);
+}
+
+#[test]
+fn resuming_a_silent_held_call_gives_the_far_end_its_time_again() {
+    let c = live_call(false);
+    c.engine.set_hold(c.id.clone(), true).unwrap();
+    c.quiet();
+    c.gw1.kill();
+    std::thread::sleep(ACTIVE_SILENCE * 2);
+    c.engine.set_hold(c.id.clone(), false).unwrap();
+    std::thread::sleep(ACTIVE_SILENCE / 2);
+    c.assert_up("just resumed");
+    c.assert_ends_once(Duration::from_secs(3), EndReason::Failed);
+}
+
+#[test]
+fn packets_that_do_not_authenticate_do_not_keep_a_call() {
+    let c = live_call(true);
+    c.relay.unsealed.store(true, Ordering::Relaxed);
+    c.gw1.kill();
+    c.assert_ends_once(Duration::from_secs(5), EndReason::Failed);
+}
+
+#[test]
+fn a_hangup_while_the_gateway_is_unreachable_reaches_it_when_it_returns() {
+    let c = live_call(false);
+    let hangup = format!("/v1/calls/{}/hangup", c.token());
+    c.gw1.kill();
+    let started = Instant::now();
+    c.engine.hangup(c.id.clone()).unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    c.assert_ends_once(Duration::from_secs(1), EndReason::LocalHangup);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(c.gw1.count("POST", &hangup), 0);
+
+    c.gw1.revive();
+    wait_until("the hangup arrives", Duration::from_secs(3), || {
+        c.gw1.count("POST", &hangup) == 1
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(c.gw1.count("POST", &hangup), 1, "and is not repeated");
+    assert_eq!(c.gw2.count("POST", &hangup), 0);
+}
+
+/// Everything that needs the gateway fails and leaves the call up; what does
+/// not need it works.
+#[test]
+fn mid_call_controls_with_the_gateway_gone_leave_the_call_up() {
+    let c = live_call(false);
+    c.gw1.kill();
+
+    assert!(matches!(
+        c.engine.transfer_call(c.id.clone(), "1003".into()),
+        Err(MobileError::NetworkError)
+    ));
+    c.assert_up("a transfer that could not be sent");
+    c.engine.set_hold(c.id.clone(), true).unwrap();
+    c.engine.set_hold(c.id.clone(), false).unwrap();
+    c.engine.set_mute(c.id.clone(), true).unwrap();
+    c.engine.send_dtmf(c.id.clone(), "5".into()).unwrap();
+
+    // A network change: the media update fails, and the call goes on.
+    let before = local_port_of(&c.engine, &c.id);
+    c.engine.notify_network_change();
+    wait_until("the media moved", Duration::from_secs(5), || {
+        local_port_of(&c.engine, &c.id) != before
+    });
+    // The PBX relay follows an authenticated packet from the new address
+    // without being told.
+    let after = local_port_of(&c.engine, &c.id);
+    *c.relay.signaled.lock().unwrap() = Some(SocketAddr::from(([127, 0, 0, 1], after)));
+    std::thread::sleep(PAST_BOTH_LIMITS);
+    c.assert_up("after a network change");
+}
+
+#[test]
+fn a_transfer_of_a_call_the_gateway_forgot_times_out_and_leaves_it_up() {
+    let gw = Instance::start("gw1");
+    let relay = Relay::start();
+    gw.with_relay(&relay);
+    let (mut engine, app, speaker) = engine(&[&gw]);
+    engine.transfer_poll_interval = Duration::from_millis(20);
+    engine.transfer_timeout = Duration::from_millis(600);
+    engine.register_device(registration()).unwrap();
+    let id = call(&engine);
+    wait_until("audio from the far end", Duration::from_secs(3), || {
+        speaker.loud_frames.load(Ordering::Relaxed) >= 10
+    });
+    gw.says("unknown");
+    let token = engine.calls.lock().unwrap()[&id]
+        .call_token
+        .clone()
+        .unwrap();
+    let route = engine.calls.lock().unwrap()[&id].route.clone();
+    let leg = TransferLeg {
+        call_id: &id,
+        call_token: &token,
+        route: &route,
+    };
+    let outcome = runtime().block_on(engine.await_transfer_outcome(&[leg]));
+    assert!(matches!(outcome, Err(MobileError::Timeout)), "{outcome:?}");
+    flush(&engine);
+    assert!(app.ended(&id).is_empty());
+}
+
+/// The edge in front of a dead gateway answers 502.
+#[test]
+fn a_5xx_on_the_status_poll_is_an_unreachable_instance() {
+    let c = live_call(false);
+    c.gw1.says("http502");
+    std::thread::sleep(PAST_BOTH_LIMITS);
+    c.assert_up("audio is arriving");
+    c.quiet();
+    c.assert_ends_once(Duration::from_secs(4), EndReason::Failed);
+}
+
+#[test]
+fn a_token_that_stays_rejected_does_not_keep_a_dead_call_up() {
+    let c = live_call(false);
+    c.gw1.says("http401");
+    std::thread::sleep(PAST_BOTH_LIMITS);
+    c.assert_up("audio is arriving");
+    c.quiet();
+    c.assert_ends_once(Duration::from_secs(4), EndReason::Failed);
+}
+
+#[test]
+fn a_rejected_token_is_given_the_longer_limit() {
+    let c = live_call(false);
+    c.quiet();
+    c.gw1.says("http401");
+    std::thread::sleep(Duration::from_millis(2000));
+    c.assert_up("the token may yet be replaced");
+    c.assert_ends_once(Duration::from_secs(4), EndReason::Failed);
+}
+
+/// Another instance answering is only believed once our own has failed again
+/// since.
+#[test]
+fn an_instance_that_answers_again_after_the_other_did_keeps_the_call() {
+    let c = live_call(false);
+    c.quiet();
+    std::thread::sleep(ACTIVE_SILENCE + Duration::from_millis(200));
+    let healed = Arc::clone(&c.gw1.0);
+    let asked = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&asked);
+    *c.gw2.0.on_health.lock().unwrap() = Some(Box::new(move || {
+        *healed.status.lock().unwrap() = None;
+        seen.store(true, Ordering::SeqCst);
+    }));
+    c.gw1.says("drop");
+    wait_until(
+        "the other instance is asked",
+        Duration::from_secs(3),
+        || asked.load(Ordering::SeqCst),
+    );
+    c.gw1.wait_for_polls(4);
+    c.assert_up("our own instance answered the next poll");
+}
+
+#[test]
+fn a_call_the_core_gives_up_on_is_hung_up_when_the_gateway_returns() {
+    let c = live_call(false);
+    let token = c.token();
+    c.quiet();
+    c.gw1.kill();
+    c.assert_ends_once(Duration::from_secs(4), EndReason::Failed);
+    c.gw1.revive();
+    wait_until("the hangup arrives", Duration::from_secs(3), || {
+        c.gw1.hangups(&token) == 1
+    });
+    flush(&c.engine);
+    assert!(c.app.errors.lock().unwrap().is_empty(), "quietly");
+}
+
+#[test]
+fn a_call_given_up_on_as_unknown_is_hung_up() {
+    let c = live_call(false);
+    let token = c.token();
+    c.quiet();
+    c.gw1.says("unknown");
+    c.assert_ends_once(Duration::from_secs(4), EndReason::RemoteHangup);
+    wait_until("the hangup", Duration::from_secs(3), || {
+        c.gw1.hangups(&token) == 1
+    });
+}
+
+#[test]
+fn a_call_the_gateway_ended_is_not_hung_up() {
+    let c = live_call(false);
+    let token = c.token();
+    c.gw1.says("ended");
+    c.assert_ends_once(Duration::from_secs(3), EndReason::RemoteHangup);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.gw1.hangups(&token), 0);
+}
+
+#[test]
+fn a_hangup_waiting_to_be_retried_does_not_keep_a_dropped_engine_alive() {
+    let c = live_call(false);
+    let token = c.token();
+    c.gw1.kill();
+    c.engine.hangup(c.id.clone()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let dispatcher = Arc::downgrade(&c.engine.events);
+    let LiveCall { gw1, engine, .. } = c;
+    drop(engine);
+    wait_until("the dispatcher goes", Duration::from_secs(2), || {
+        dispatcher.upgrade().is_none()
+    });
+    gw1.revive();
+    wait_until("late hangup", Duration::from_secs(3), || {
+        gw1.hangups(&token) == 1
+    });
+}
+
+fn slow_retry(c: &LiveCall) {
+    c.engine
+        .gateway
+        .set_hangup_retry(gateway_client::HangupRetry {
+            first: Duration::from_secs(30),
+            max: Duration::from_secs(30),
+            give_up: Duration::from_secs(120),
+        });
+}
+
+fn hang_up_unreachable_then_revive(c: &LiveCall) -> String {
+    slow_retry(c);
+    let token = c.token();
+    c.gw1.kill();
+    c.engine.hangup(c.id.clone()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    c.gw1.revive();
+    token
+}
+
+#[test]
+fn a_network_change_retries_a_waiting_hangup_at_once() {
+    let c = live_call(false);
+    let token = hang_up_unreachable_then_revive(&c);
+    c.engine.notify_network_change();
+    wait_until("the hangup", Duration::from_secs(3), || {
+        c.gw1.hangups(&token) == 1
+    });
+}
+
+#[test]
+fn a_new_token_retries_a_waiting_hangup_at_once() {
+    let c = live_call(false);
+    let token = hang_up_unreachable_then_revive(&c);
+    c.engine.set_gateway_token("fresh".into());
+    wait_until("the hangup", Duration::from_secs(3), || {
+        c.gw1.hangups(&token) == 1
+    });
+}
+
+/// A second call, on its own relay; the first is held by it.
+fn second_call(c: &LiveCall) -> (String, Arc<Relay>) {
+    let relay = Relay::start();
+    c.gw1.with_relay(&relay);
+    let id = call(&c.engine);
+    let heard = c.speaker.loud_frames.load(Ordering::Relaxed);
+    wait_until("audio on the second call", Duration::from_secs(3), || {
+        c.speaker.loud_frames.load(Ordering::Relaxed) > heard + 10
+    });
+    (id, relay)
+}
+
+#[test]
+fn of_two_calls_only_the_silent_one_ends() {
+    let c = live_call(false);
+    let (second, relay) = second_call(&c);
+    c.gw1.kill();
+    relay.quiet.store(true, Ordering::Relaxed);
+    wait_until("the silent call ends", Duration::from_secs(4), || {
+        flush(&c.engine);
+        !c.app.ended(&second).is_empty()
+    });
+    std::thread::sleep(PAST_BOTH_LIMITS);
+    c.assert_up("its audio still arrives");
+    assert_eq!(c.app.ended(&second).len(), 1);
+}
+
+#[test]
+fn an_attended_transfer_with_the_gateway_gone_leaves_both_calls_up() {
+    let c = live_call(false);
+    let (second, _relay) = second_call(&c);
+    c.gw1.kill();
+    assert!(matches!(
+        c.engine.transfer_attended(c.id.clone(), second.clone()),
+        Err(MobileError::NetworkError)
+    ));
+    std::thread::sleep(PAST_BOTH_LIMITS);
+    c.assert_up("the first call");
+    assert!(c.app.ended(&second).is_empty());
+    assert_eq!(c.engine.get_calls().len(), 2);
+}
+
+fn short_status_timeouts(engine: &AriaMobileEngine) {
+    engine
+        .gateway
+        .set_status_timeouts(gateway_client::StatusTimeouts {
+            connected: Duration::from_millis(200),
+            other: Duration::from_secs(3),
+        });
+}
+
+#[test]
+fn a_status_poll_nothing_answers_times_out_and_counts_as_unreachable() {
+    let c = live_call(false);
+    short_status_timeouts(&c.engine);
+    c.quiet();
+    c.gw1.says("hang");
+    c.assert_ends_once(Duration::from_secs(4), EndReason::Failed);
+}
+
+/// The ringing watch has no media to go by, and waits longer for an answer.
+#[test]
+fn the_ringing_watch_is_not_held_to_the_connected_timeout() {
+    let gw = Instance::start("gw1");
+    let (engine, app, _) = engine(&[&gw]);
+    short_status_timeouts(&engine);
+    gw.says("slow_ended");
+    let offer = CallOffer {
+        call_token: "gw1-in".into(),
+        caller_uri: "2000@pbx".into(),
+        caller_name: None,
+        sdp_offer: String::new(),
+        move_id: None,
+        hold_return_id: None,
+        hold_return_name: None,
+        originate: None,
+        returning: None,
+    };
+    engine.watch_incoming(&offer, engine.gateway.primary_route(), false);
+    wait_until("the caller gave up", Duration::from_secs(3), || {
+        flush(&engine);
+        !app.ended("incoming-gw1-in").is_empty()
+    });
+}
+
+#[test]
+fn status_polls_are_given_five_and_twelve_seconds() {
+    let timeouts = gateway_client::StatusTimeouts::default();
+    assert_eq!(timeouts.connected, Duration::from_secs(5));
+    assert_eq!(timeouts.other, Duration::from_secs(12));
+}
+
+/// A 401 is the instance answering: what it did not answer before it no
+/// longer counts towards losing it.
+#[test]
+fn a_401_restarts_the_unreachable_clock() {
+    let c = live_call(false);
+    c.gw2.kill();
+    c.quiet();
+    c.gw1.says("drop");
+    std::thread::sleep(Duration::from_millis(2000));
+    c.gw1.says("http401");
+    c.gw1.wait_for_polls(2);
+    c.gw1.says("drop");
+    std::thread::sleep(Duration::from_millis(2000));
+    c.assert_up("unreachable for less than the limit since it answered");
 }

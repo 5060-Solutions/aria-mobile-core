@@ -202,6 +202,54 @@ const INSTANCE_LOST_AFTER: Duration = Duration::from_secs(15);
 /// ...or after this long whatever else answers.
 const INSTANCE_LOST_ALONE_AFTER: Duration = Duration::from_secs(60);
 
+/// A live call that the gateway can no longer speak for (its instance is
+/// lost, or it answers `unknown`) is still up while the far end's media
+/// arrives, and ends once none has for this long: a hangup the gateway cannot
+/// report shows only as the media stopping. The PBX relay only forwards what
+/// a party sends, so this has to outlast a gap in a live call: a network
+/// change, or a far end that suppresses silence.
+const MEDIA_SILENCE_LIMIT: Duration = Duration::from_secs(15);
+/// The same for a call held here, whose user is not listening for it: as
+/// long as the PBX relay waits before it gives a session up.
+const HELD_MEDIA_SILENCE_LIMIT: Duration = Duration::from_secs(120);
+
+/// The status a poll makes up for a call whose instance is lost; the gateway
+/// never sends it.
+const INSTANCE_LOST: &str = "instance_lost";
+
+/// What the status poll of a connected call reports when its instance is
+/// taken to be lost.
+fn instance_lost() -> CallStatusResponse {
+    CallStatusResponse {
+        status: INSTANCE_LOST.into(),
+        reason: Some("gateway_lost".into()),
+        transfer: None,
+        transfer_code: None,
+        originate_refer: None,
+        cancel_reason: None,
+    }
+}
+
+/// Whether the far end of `call_id` has been heard recently enough for the
+/// call to be up whatever the gateway says, with `limits` for a call that is
+/// not held and one that is. A call that never received media has not.
+fn media_alive(calls: &CallMap, call_id: &str, limits: (Duration, Duration)) -> bool {
+    let calls = calls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    calls.get(call_id).is_some_and(|call| {
+        let limit = if call.info.on_hold {
+            limits.1
+        } else {
+            limits.0
+        };
+        call.media
+            .as_ref()
+            .and_then(media::MobileMediaSession::silent_for)
+            .is_some_and(|silent| silent < limit)
+    })
+}
+
 /// Tell the app that background work had the gateway token of `generation`
 /// rejected, unless it has already been told about this token.
 fn report_auth_rejected(auth: &auth::GatewayAuth, events: &Dispatcher, generation: u64) {
@@ -313,52 +361,183 @@ fn stop_call(call: &mut ActiveCallState) {
     }
 }
 
-/// Hang a call up at the gateway, in the background after it has already
-/// ended locally.
-///
-/// A failure other than a rejected token is retried once on the call's own
-/// gateway instance: a 404 there means the gateway does not know the call
-/// (it lost it, or the app is talking to it with the wrong token), and the
-/// far end may still be connected. If the retry fails too, the app is told
-/// through `on_error`, since nothing else would notice. A rejected token is
-/// reported through `on_auth_required`.
-async fn hang_up_at_gateway(
-    gateway: &gateway_client::GatewayClient,
-    auth: &auth::GatewayAuth,
-    events: &Dispatcher,
-    route: &Route,
-    call_id: &str,
-    call_token: &str,
-) {
-    let mut last = MobileError::NetworkError;
-    for attempt in 0..2 {
-        let (token, generation) = auth.snapshot();
-        match gateway.hangup_call(route, &token, call_token).await {
-            Ok(()) => {
-                log::info!("Call {call_id} hung up at the gateway");
+/// What hanging a call up at the gateway needs, in a task of its own that
+/// may outlive the engine: it holds neither the dispatcher nor the engine.
+struct HangUp {
+    gateway: Arc<gateway_client::GatewayClient>,
+    auth: Arc<auth::GatewayAuth>,
+    events: std::sync::Weak<Dispatcher>,
+    /// Sent on by a new gateway token and by a network change; closed once
+    /// the engine is dropped.
+    wake: tokio::sync::watch::Receiver<()>,
+}
+
+/// How a [`HangUp`]'s wait ended.
+enum Pause {
+    Over,
+    Woken,
+    EngineGone,
+}
+
+/// What is left of `give_up`, by whichever clock says more has passed: the
+/// one that stands still while the phone sleeps (`awake`) or the wall clock,
+/// which may have been set back.
+fn time_left(
+    give_up: Duration,
+    awake: Duration,
+    wall: Result<Duration, std::time::SystemTimeError>,
+) -> Duration {
+    give_up.saturating_sub(awake.max(wall.unwrap_or_default()))
+}
+
+/// Which call to hang up, and whether to tell the app when it cannot be done.
+struct HangUpCall {
+    route: Route,
+    call_id: String,
+    call_token: String,
+    /// False for a call the core ended by itself: the app asked for nothing.
+    report: bool,
+}
+
+impl HangUp {
+    /// Run `call`'s hangup in the background.
+    fn start(self, call: HangUpCall) {
+        runtime().spawn(self.run(call));
+    }
+
+    fn engine_gone(&self) -> bool {
+        self.wake.has_changed().is_err()
+    }
+
+    /// Wait up to `limit` for a wake.
+    async fn pause(&mut self, limit: Duration) -> Pause {
+        tokio::select! {
+            woken = self.wake.changed() => match woken {
+                Ok(()) => Pause::Woken,
+                Err(_) => Pause::EngineGone,
+            },
+            () = tokio::time::sleep(limit) => Pause::Over,
+        }
+    }
+
+    /// Wait out `limit` whatever wakes arrive. False, at once, if the engine
+    /// is dropped.
+    async fn hold(&mut self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, async { while self.wake.changed().await.is_ok() {} })
+            .await
+            .is_err()
+    }
+
+    /// Hang a call up at the gateway, after it has already ended locally.
+    ///
+    /// A failure is retried once at once on the call's own gateway instance:
+    /// a 404 there means the gateway does not know the call (it lost it, or
+    /// the app is talking to it with the wrong token), and the far end may
+    /// still be connected. If that fails too, the app is told through
+    /// `on_error`, since nothing else would notice. Unless the gateway said
+    /// it does not know the call, the hangup is then tried again with backoff
+    /// (see [`gateway_client::HangupRetry`]), sooner after a network change
+    /// or a new token, so that a gateway that comes back ends the call at the
+    /// PBX. Whatever wait reaches the give-up time, one last try follows it.
+    ///
+    /// A rejected token is reported through `on_auth_required`, and the next
+    /// try waits for another one. It is sent as soon as that arrives the
+    /// first time; while new tokens keep being rejected, the report and the
+    /// try wait out the backoff first, so that a gateway refusing every token
+    /// is not asked, nor the app for one, in a loop.
+    async fn run(mut self, call: HangUpCall) {
+        let HangUpCall {
+            route,
+            call_id,
+            call_token,
+            report,
+        } = call;
+        let retry = self.gateway.hangup_retry();
+        let started = (Instant::now(), std::time::SystemTime::now());
+        let left = || time_left(retry.give_up, started.0.elapsed(), started.1.elapsed());
+        let mut delay = retry.first;
+        let mut failures = 0u32;
+        // Rejected tokens in a row.
+        let mut rejected = 0u32;
+        loop {
+            let last = left().is_zero();
+            let (token, generation) = self.auth.snapshot();
+            match self.gateway.hangup_call(&route, &token, &call_token).await {
+                Ok(()) => {
+                    log::info!("Call {call_id} hung up at the gateway");
+                    return;
+                }
+                Err(MobileError::AuthenticationError) => {
+                    rejected += 1;
+                    if self.engine_gone() {
+                        return;
+                    }
+                    if rejected > 1 && !last {
+                        if !self.hold(delay.min(left())).await {
+                            return;
+                        }
+                        delay = (delay * 2).min(retry.max);
+                    }
+                    if let Some(events) = self.events.upgrade() {
+                        report_auth_rejected(&self.auth, &events, generation);
+                    }
+                    while !last && self.auth.snapshot().1 == generation && !left().is_zero() {
+                        if matches!(self.pause(left()).await, Pause::EngineGone) {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    rejected = 0;
+                    failures += 1;
+                    log::warn!("Hangup of {call_id} failed (attempt {failures}): {e}");
+                    let unknown = matches!(e, MobileError::InvalidState);
+                    if report && (failures == 2 || (last && failures < 2)) {
+                        let why = if unknown {
+                            "the gateway does not know the call".to_string()
+                        } else {
+                            e.to_string()
+                        };
+                        if let Some(events) = self.events.upgrade() {
+                            events.error(
+                                "hangup".into(),
+                                format!(
+                                    "Call {call_id} ended here, but the gateway did not confirm \
+                                     the hangup ({why}). The other party may still be connected."
+                                ),
+                            );
+                        }
+                    }
+                    if failures >= 2 {
+                        if unknown {
+                            return;
+                        }
+                        if !last {
+                            let wait = delay.min(left());
+                            let until = tokio::time::Instant::now() + wait;
+                            match self.pause(wait).await {
+                                Pause::Woken => delay = retry.first,
+                                Pause::Over => delay = (delay * 2).min(retry.max),
+                                // Nothing wakes this any more.
+                                Pause::EngineGone => {
+                                    tokio::time::sleep_until(until).await;
+                                    delay = (delay * 2).min(retry.max);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if last {
+                log::warn!("Gave up hanging up {call_id} at the gateway");
                 return;
             }
-            Err(MobileError::AuthenticationError) => {
-                report_auth_rejected(auth, events, generation);
+            if self.auth.current().is_none() {
+                log::warn!("No gateway token; {call_id} is not hung up at the gateway");
                 return;
-            }
-            Err(e) => {
-                log::warn!("Hangup of {call_id} failed (attempt {}): {e}", attempt + 1);
-                last = e;
             }
         }
     }
-    let why = match last {
-        MobileError::InvalidState => "the gateway does not know the call".to_string(),
-        other => other.to_string(),
-    };
-    events.error(
-        "hangup".into(),
-        format!(
-            "Call {call_id} ended here, but the gateway did not confirm the hangup ({why}). \
-             The other party may still be connected."
-        ),
-    );
 }
 
 /// Delays between cancel attempts that get 404 while `POST /v1/calls` is
@@ -666,6 +845,12 @@ pub struct AriaMobileEngine {
     /// (`INSTANCE_LOST_AFTER`, `INSTANCE_LOST_ALONE_AFTER`); fields so tests
     /// can shorten them.
     instance_lost_after: (Duration, Duration),
+    /// (`MEDIA_SILENCE_LIMIT`, `HELD_MEDIA_SILENCE_LIMIT`); a field so tests
+    /// can shorten them.
+    media_silence: (Duration, Duration),
+    /// Wakes hangups waiting to be retried (see [`HangUp`]). Only the engine
+    /// holds it.
+    retry_wake: tokio::sync::watch::Sender<()>,
     /// Finds the public IP (STUN); see [`StunProbe`].
     stun_probe: StunProbe,
     /// Leave a call's media alone on a network change that kept its path
@@ -762,6 +947,9 @@ enum PollAction {
     Reject,
     /// Hang the (answered) call up, then stop polling.
     HangUp,
+    /// The core ended the connected call `call_id` by itself: hang it up
+    /// without telling the app how that goes, then stop polling.
+    HangUpQuietly(String),
 }
 
 /// How many outgoing call_ids are remembered once used, so that a late
@@ -919,6 +1107,8 @@ impl AriaMobileEngine {
             registrar,
             rebind_stun_budget: REBIND_STUN_BUDGET,
             instance_lost_after: (INSTANCE_LOST_AFTER, INSTANCE_LOST_ALONE_AFTER),
+            media_silence: (MEDIA_SILENCE_LIMIT, HELD_MEDIA_SILENCE_LIMIT),
+            retry_wake: tokio::sync::watch::Sender::new(()),
             stun_probe: Arc::new(|| Box::pin(media::stun_public_ip())),
             keep_unchanged_path: true,
             stun_hint: Arc::default(),
@@ -969,6 +1159,7 @@ impl AriaMobileEngine {
     /// one. Background polls pick the new token up on their next request.
     pub fn set_gateway_token(&self, token: String) {
         self.auth.set(token);
+        self.retry_wake.send_replace(());
         // A network-change recovery that stopped at a 401 resumes with it.
         if self.registrar.auth_blocked.swap(false, Ordering::SeqCst) {
             log::info!("New gateway token: resuming registration recovery");
@@ -1004,6 +1195,15 @@ impl AriaMobileEngine {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .ringing
                     .is_empty()
+        }
+    }
+
+    fn hang_up(&self) -> HangUp {
+        HangUp {
+            gateway: Arc::clone(&self.gateway),
+            auth: Arc::clone(&self.auth),
+            events: Arc::downgrade(&self.events),
+            wake: self.retry_wake.subscribe(),
         }
     }
 
@@ -1408,9 +1608,10 @@ impl AriaMobileEngine {
             .ok_or(MobileError::InvalidState)?;
         runtime().block_on(async {
             let (token, generation) = self.auth.snapshot();
+            let timeout = self.gateway.status_timeouts().other;
             let status = match self
                 .gateway
-                .get_call_status(&route, &token, &call_token)
+                .get_call_status(&route, &token, &call_token, timeout)
                 .await
             {
                 Err(MobileError::AuthenticationError) => {
@@ -1658,13 +1859,11 @@ impl AriaMobileEngine {
         };
         if !connected {
             log::info!("{call_id} ended as it was answered; hanging up");
-            let (gateway, auth, handler) = (
-                Arc::clone(&self.gateway),
-                Arc::clone(&self.auth),
-                Arc::clone(&self.events),
-            );
-            runtime().spawn(async move {
-                hang_up_at_gateway(&gateway, &auth, &handler, &route, &call_id, &call_token).await;
+            self.hang_up().start(HangUpCall {
+                route,
+                call_id,
+                call_token,
+                report: true,
             });
             return Err(MobileError::InvalidState);
         }
@@ -2259,19 +2458,11 @@ impl AriaMobileEngine {
                     pending
                         .events
                         .emit_ended(&self.events, &pending.info, EndReason::Failed);
-                    let gateway = Arc::clone(&self.gateway);
-                    let auth = Arc::clone(&self.auth);
-                    let handler = Arc::clone(&self.events);
-                    runtime().spawn(async move {
-                        hang_up_at_gateway(
-                            &gateway,
-                            &auth,
-                            &handler,
-                            &route,
-                            &call_id,
-                            &call_token,
-                        )
-                        .await;
+                    self.hang_up().start(HangUpCall {
+                        route,
+                        call_id: call_id.clone(),
+                        call_token,
+                        report: true,
                     });
                     return Err(error);
                 }
@@ -2375,9 +2566,7 @@ impl AriaMobileEngine {
         answered: impl std::future::Future<Output = Option<(String, Route)>> + Send + 'static,
         mut cancel_outcome: tokio::sync::watch::Receiver<Option<bool>>,
     ) {
-        let gateway = Arc::clone(&self.gateway);
-        let auth = Arc::clone(&self.auth);
-        let handler = Arc::clone(&self.events);
+        let hang_up = self.hang_up();
         runtime().spawn(async move {
             // A 409 (cancelled) or any other failure leaves nothing to hang up.
             let Some((call_token, route)) = answered.await else {
@@ -2394,7 +2583,14 @@ impl AriaMobileEngine {
                 return;
             }
             log::info!("Cancelled outgoing call was answered; hanging it up");
-            hang_up_at_gateway(&gateway, &auth, &handler, &route, &call_id, &call_token).await;
+            hang_up
+                .run(HangUpCall {
+                    route,
+                    call_id,
+                    call_token,
+                    report: true,
+                })
+                .await;
         });
     }
 
@@ -2449,12 +2645,11 @@ impl AriaMobileEngine {
             log::warn!("No gateway token; call {call_id} was not hung up at the gateway");
             return Err(MobileError::AuthenticationError);
         }
-        let gateway = Arc::clone(&self.gateway);
-        let auth = Arc::clone(&self.auth);
-        let events = Arc::clone(&self.events);
-        let route = call.route.clone();
-        runtime().spawn(async move {
-            hang_up_at_gateway(&gateway, &auth, &events, &route, &call_id, &call_token).await;
+        self.hang_up().start(HangUpCall {
+            route: call.route.clone(),
+            call_id,
+            call_token,
+            report: true,
         });
         Ok(())
     }
@@ -2698,7 +2893,12 @@ impl AriaMobileEngine {
                 let call_id = leg.call_id;
                 let status = match self
                     .gateway
-                    .get_call_status(leg.route, &token, leg.call_token)
+                    .get_call_status(
+                        leg.route,
+                        &token,
+                        leg.call_token,
+                        self.gateway.status_timeouts().other,
+                    )
                     .await
                 {
                     Ok(status) => status,
@@ -2712,7 +2912,12 @@ impl AriaMobileEngine {
                     }
                 };
                 let succeeded = transferred.iter().any(|t| *t);
-                if gone[i].is_gone(&status.status) {
+                // A gateway that merely forgot a call whose audio still
+                // arrives has not ended it: the wait goes on.
+                let forgotten = !succeeded
+                    && status.status == "unknown"
+                    && media_alive(&self.calls, call_id, self.media_silence);
+                if gone[i].is_gone(&status.status) && !forgotten {
                     // The call is over at the gateway. Whoever removes it
                     // from the map (this, the status poll, or a hangup)
                     // reports `Ended`, once. After another call of the
@@ -2723,7 +2928,16 @@ impl AriaMobileEngine {
                     } else {
                         EndReason::from_gateway(status.reason.as_deref(), EndReason::RemoteHangup)
                     };
-                    end_call_locally(&self.calls, &self.events, call_id, reason);
+                    let ended = end_call_locally(&self.calls, &self.events, call_id, reason);
+                    // Given up on here, not ended by the gateway.
+                    if ended && status.status == "unknown" && !succeeded {
+                        self.hang_up().start(HangUpCall {
+                            route: leg.route.clone(),
+                            call_id: call_id.to_string(),
+                            call_token: leg.call_token.to_string(),
+                            report: false,
+                        });
+                    }
                     if reason == EndReason::Transferred {
                         log::info!("Call {call_id} transferred");
                         transferred[i] = true;
@@ -2807,14 +3021,11 @@ impl AriaMobileEngine {
         if !end_call_locally(&self.calls, &self.events, &call_id, EndReason::Transferred) {
             return;
         }
-        let (gateway, auth, events) = (
-            Arc::clone(&self.gateway),
-            Arc::clone(&self.auth),
-            Arc::clone(&self.events),
-        );
-        let (route, call_token) = (leg.route.clone(), leg.call_token.to_string());
-        runtime().spawn(async move {
-            hang_up_at_gateway(&gateway, &auth, &events, &route, &call_id, &call_token).await;
+        self.hang_up().start(HangUpCall {
+            route: leg.route.clone(),
+            call_id,
+            call_token: leg.call_token.to_string(),
+            report: true,
         });
     }
 
@@ -3121,9 +3332,10 @@ impl AriaMobileEngine {
     /// With `watch_instance`, an instance that stops answering is treated as
     /// gone: once it has been unreachable for [`INSTANCE_LOST_AFTER`] while
     /// another instance answers (or [`INSTANCE_LOST_ALONE_AFTER`] in any
-    /// case), `on_status` gets `ended` with reason `gateway_lost`. A phone
-    /// that is itself offline reaches no instance, so a short outage or a
-    /// network handover does not end the call.
+    /// case), `on_status` gets [`INSTANCE_LOST`] with reason `gateway_lost`,
+    /// on every poll until it answers again. A phone that is itself offline
+    /// reaches no instance, so a short outage or a network handover does not
+    /// end the call.
     fn spawn_status_poll(
         &self,
         route: Route,
@@ -3137,9 +3349,13 @@ impl AriaMobileEngine {
         let gateway = Arc::clone(&self.gateway);
         let auth = Arc::clone(&self.auth);
         let handler = Arc::clone(&self.events);
+        let mut hang_up = Some(self.hang_up());
         let interval = self.poll_interval;
         let (lost_after, lost_alone_after) = self.instance_lost_after;
         let mut unreachable_since: Option<Instant> = None;
+        let mut unauthorized_since: Option<Instant> = None;
+        // Another instance answered after our last failed poll.
+        let mut another_answered = false;
 
         // A task on the shared runtime rather than a thread with its own: no
         // thread per call, and the request goes out on the call's own route
@@ -3161,38 +3377,58 @@ impl AriaMobileEngine {
                 // With no token at all the request goes out unauthenticated,
                 // so the gateway's 401 reaches the app the same way.
                 let (token, generation) = auth.snapshot();
-                let polled = gateway.get_call_status(&route, &token, &call_token).await;
+                let timeouts = gateway.status_timeouts();
+                let timeout = if watch_instance {
+                    timeouts.connected
+                } else {
+                    timeouts.other
+                };
+                let polled = gateway
+                    .get_call_status(&route, &token, &call_token, timeout)
+                    .await;
                 let polled = match polled {
                     Err(MobileError::NetworkError | MobileError::Timeout) if watch_instance => {
                         let since = *unreachable_since.get_or_insert_with(Instant::now);
                         let down = since.elapsed();
-                        if down >= lost_alone_after
-                            || (down >= lost_after && gateway.another_instance_up(&route).await)
-                        {
-                            log::warn!(
-                                "Gateway instance {} holding {} has been unreachable for {:?}; \
-                                 ending the call",
+                        // This poll started after that answer: ours is still
+                        // down while another is up.
+                        let confirmed = std::mem::take(&mut another_answered);
+                        if down >= lost_alone_after || (confirmed && down >= lost_after) {
+                            log::debug!(
+                                "Gateway instance {} holding {} has been unreachable for {:?}",
                                 route.target(),
                                 call_token,
                                 down
                             );
-                            Ok(CallStatusResponse {
-                                status: "ended".into(),
-                                reason: Some("gateway_lost".into()),
-                                transfer: None,
-                                transfer_code: None,
-                                originate_refer: None,
-                                cancel_reason: None,
-                            })
+                            if down < lost_alone_after {
+                                another_answered = gateway.another_instance_up(&route).await;
+                            }
+                            Ok(instance_lost())
                         } else {
+                            if down >= lost_after {
+                                another_answered = gateway.another_instance_up(&route).await;
+                            }
                             Err(MobileError::NetworkError)
                         }
                     }
-                    other => {
-                        if other.is_ok() {
-                            unreachable_since = None;
+                    // The instance answers, but says nothing about the call.
+                    // A token nobody replaces must not keep a dead call up.
+                    Err(MobileError::AuthenticationError) if watch_instance => {
+                        unreachable_since = None;
+                        another_answered = false;
+                        let since = *unauthorized_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= lost_alone_after {
+                            report_auth_rejected(&auth, &handler, generation);
+                            Ok(instance_lost())
+                        } else {
+                            Err(MobileError::AuthenticationError)
                         }
-                        other
+                    }
+                    answered => {
+                        unreachable_since = None;
+                        unauthorized_since = None;
+                        another_answered = false;
+                        answered
                     }
                 };
                 match polled {
@@ -3209,16 +3445,26 @@ impl AriaMobileEngine {
                         }
                         PollAction::HangUp => {
                             stop.store(true, Ordering::Relaxed);
-                            let call_id = format!("incoming-{call_token}");
-                            hang_up_at_gateway(
-                                &gateway,
-                                &auth,
-                                &handler,
-                                &route,
-                                &call_id,
-                                &call_token,
-                            )
-                            .await;
+                            if let Some(hang_up) = hang_up.take() {
+                                hang_up.start(HangUpCall {
+                                    route: route.clone(),
+                                    call_id: format!("incoming-{call_token}"),
+                                    call_token: call_token.clone(),
+                                    report: true,
+                                });
+                            }
+                            break;
+                        }
+                        PollAction::HangUpQuietly(call_id) => {
+                            stop.store(true, Ordering::Relaxed);
+                            if let Some(hang_up) = hang_up.take() {
+                                hang_up.start(HangUpCall {
+                                    route: route.clone(),
+                                    call_id,
+                                    call_token: call_token.clone(),
+                                    report: false,
+                                });
+                            }
                             break;
                         }
                     },
@@ -3241,6 +3487,10 @@ impl AriaMobileEngine {
     /// When the gateway reports the call gone, the poll thread tears the call
     /// down and emits `Ended` itself, so apps learn of a remote hangup through
     /// `on_call_state_changed` without polling `check_remote_hangup`.
+    ///
+    /// Only `ended` is the gateway saying the call is over. When its instance
+    /// is lost, or it says `unknown`, the call stays up while the far end's
+    /// media arrives ([`media_alive`]) and polling goes on.
     fn start_call_status_poll(
         &self,
         call_id: String,
@@ -3252,9 +3502,24 @@ impl AriaMobileEngine {
         let handler = Arc::clone(&self.events);
         let remote_ended = Arc::clone(&self.remote_ended);
         let mut gone = GoneDetector::default();
+        let media_silence = self.media_silence;
+        let mut kept = false;
 
         self.spawn_status_poll(route, call_token, stop, None, true, move |status| {
-            if !gone.is_gone(&status.status) {
+            if status.status != INSTANCE_LOST && !gone.is_gone(&status.status) {
+                // An `unknown` short of the three says nothing either way.
+                kept &= status.status == "unknown";
+                return PollAction::Continue;
+            }
+            if status.status != "ended" && media_alive(&calls, &call_id, media_silence) {
+                if !kept {
+                    log::warn!(
+                        "The gateway cannot speak for {call_id} ({}), but its audio still \
+                         arrives; keeping it up",
+                        status.status
+                    );
+                    kept = true;
+                }
                 return PollAction::Continue;
             }
             log::info!(
@@ -3278,7 +3543,13 @@ impl AriaMobileEngine {
                     ended.drain(..excess);
                 }
             }
-            PollAction::Stop
+            // `ended` is the gateway's word; otherwise it may still hold a
+            // call the core has just given up on.
+            if ended && status.status != "ended" && reason != EndReason::Moved {
+                PollAction::HangUpQuietly(call_id.clone())
+            } else {
+                PollAction::Stop
+            }
         });
     }
 
@@ -3744,6 +4015,7 @@ impl AriaMobileEngine {
         // Connections pooled over the old network may be dead but not
         // closed; a request sent on one would wait out its timeout.
         self.gateway.reset_connections();
+        self.retry_wake.send_replace(());
         self.request_recovery(true);
     }
 
@@ -5046,6 +5318,242 @@ mod tests {
         assert!(message.contains("may still be connected"), "{message}");
         assert_eq!(recorder.states().len(), 1);
         assert!(stop.load(Ordering::Relaxed));
+    }
+
+    fn quick_retry(engine: &AriaMobileEngine, first: u64, give_up: u64) {
+        engine
+            .gateway
+            .set_hangup_retry(gateway_client::HangupRetry {
+                first: Duration::from_millis(first),
+                max: Duration::from_secs(10),
+                give_up: Duration::from_millis(give_up),
+            });
+    }
+
+    /// Drops the first two hangups, then answers `then`.
+    fn gateway_failing_twice_then(then: u16) -> MockGateway {
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        MockGateway::start(move |_| {
+            if n.fetch_add(1, Ordering::SeqCst) < 2 {
+                (0, String::new())
+            } else {
+                (then, "{}".into())
+            }
+        })
+    }
+
+    #[test]
+    fn a_retry_answered_404_stops() {
+        let gw = gateway_failing_twice_then(404);
+        let (engine, _) = engine(&gw.base_url);
+        quick_retry(&engine, 20, 5000);
+        insert_call(&engine, "c1", "tok");
+        engine.hangup("c1".into()).unwrap();
+        assert!(eventually(|| count(&gw, "/v1/calls/tok/hangup") == 3));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(count(&gw, "/v1/calls/tok/hangup"), 3);
+    }
+
+    /// Tries at once, again at once, after 400 ms, and one last time when
+    /// the wait that reaches the limit ends; none after it.
+    #[test]
+    fn one_last_try_is_made_at_the_give_up_time() {
+        let gw = MockGateway::start(|_| (0, String::new()));
+        let (engine, _) = engine(&gw.base_url);
+        quick_retry(&engine, 400, 600);
+        insert_call(&engine, "c1", "tok");
+        engine.hangup("c1".into()).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(count(&gw, "/v1/calls/tok/hangup"), 4);
+    }
+
+    /// A wait for a token that runs out still ends with one last try.
+    #[test]
+    fn a_wait_for_a_token_ends_with_one_last_try() {
+        let gw = MockGateway::start(|_| (401, "{}".into()));
+        let (engine, _) = engine(&gw.base_url);
+        quick_retry(&engine, 100, 400);
+        insert_call(&engine, "c1", "tok");
+        engine.hangup("c1".into()).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(count(&gw, "/v1/calls/tok/hangup"), 2);
+    }
+
+    /// Answer every `on_auth_required` with another token the gateway
+    /// refuses, for `window`.
+    fn feed_bad_tokens(engine: &AriaMobileEngine, recorder: &Recorder, window: Duration) {
+        let until = Instant::now() + window;
+        let mut answered = 0;
+        while Instant::now() < until {
+            if recorder.auth_required() > answered {
+                answered += 1;
+                engine.set_gateway_token(format!("bad{answered}"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_gateway_refusing_every_token_is_not_asked_in_a_loop() {
+        let gw = MockGateway::start(|_| (401, "{}".into()));
+        let (engine, recorder) = engine(&gw.base_url);
+        quick_retry(&engine, 200, 30_000);
+        insert_call(&engine, "c1", "tok");
+        engine.hangup("c1".into()).unwrap();
+
+        feed_bad_tokens(&engine, &recorder, Duration::from_secs(2));
+
+        // At once, at once with the first new token, then after 200, 400
+        // and 800 ms.
+        let sent = count(&gw, "/v1/calls/tok/hangup");
+        assert!((3..=6).contains(&sent), "{sent} hangups");
+        assert!(recorder.auth_required() <= 6);
+    }
+
+    /// The status poll asks no faster than it polls, whatever tokens arrive.
+    #[test]
+    fn a_status_poll_refusing_every_token_keeps_its_pace() {
+        let gw = MockGateway::start(|_| (401, "{}".into()));
+        let (mut engine, recorder) = engine(&gw.base_url);
+        engine.poll_interval = Duration::from_millis(200);
+        let stop = insert_call(&engine, "c1", "tok");
+        let route = engine.gateway.primary_route();
+        engine.start_call_status_poll("c1".into(), "tok".into(), route, stop);
+
+        feed_bad_tokens(&engine, &recorder, Duration::from_secs(1));
+
+        assert!(count(&gw, "/v1/calls/tok/status") <= 5);
+    }
+
+    /// Dropping the engine ends a hangup that waits for a token.
+    #[test]
+    fn a_wait_for_a_token_ends_with_the_engine() {
+        let gw = MockGateway::start(|_| (401, "{}".into()));
+        let (engine, recorder) = engine(&gw.base_url);
+        insert_call(&engine, "c1", "tok");
+        engine.hangup("c1".into()).unwrap();
+        assert!(eventually(|| recorder.auth_required() == 1));
+        std::thread::sleep(Duration::from_millis(100));
+        let client = Arc::downgrade(&engine.gateway);
+        drop(engine);
+        assert!(eventually(|| client.upgrade().is_none()));
+    }
+
+    /// The dispatcher can outlive the engine, held by a task not yet done.
+    #[test]
+    fn a_dropped_engine_is_not_asked_even_while_its_dispatcher_lives() {
+        let gw = MockGateway::start(|_| {
+            std::thread::sleep(Duration::from_millis(300));
+            (401, "{}".into())
+        });
+        let (engine, recorder) = engine(&gw.base_url);
+        insert_call(&engine, "c1", "tok");
+        engine.hangup("c1".into()).unwrap();
+        let dispatcher = Arc::clone(&engine.events);
+        drop(engine);
+        std::thread::sleep(Duration::from_millis(700));
+        dispatcher.flush();
+        assert_eq!(*recorder.auth_required.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_hangup_gives_up_by_the_wall_clock_too() {
+        let secs = Duration::from_secs;
+        // The phone slept: little time awake, much on the wall.
+        assert_eq!(time_left(secs(600), secs(10), Ok(secs(700))), secs(0));
+        assert_eq!(time_left(secs(600), secs(10), Ok(secs(100))), secs(500));
+        // The wall clock was set back.
+        let back = std::time::UNIX_EPOCH.duration_since(std::time::SystemTime::now());
+        assert_eq!(time_left(secs(600), secs(10), back), secs(590));
+    }
+
+    #[test]
+    fn a_transfer_that_gives_up_on_a_forgotten_call_hangs_it_up_quietly() {
+        let gw = attended_gateway(&[("tok", &[r#"{"status":"unknown"}"#])]);
+        let (engine, recorder) = engine(&gw.base_url);
+        insert_call(&engine, "c1", "tok");
+
+        assert!(matches!(
+            engine.transfer_call("c1".into(), "1003".into()),
+            Err(MobileError::InvalidState)
+        ));
+
+        assert!(eventually(|| count(&gw, "/v1/calls/tok/hangup") >= 1));
+        assert_eq!(ended_reasons(&recorder, "c1").len(), 1);
+        assert!(recorder.errors().is_empty());
+    }
+
+    #[test]
+    fn a_rejected_hangup_is_sent_again_with_the_next_token() {
+        let gw = MockGateway::start(|r| {
+            if r.authorization.as_deref() == Some("Bearer fresh") {
+                (200, "{}".into())
+            } else {
+                (401, "{}".into())
+            }
+        });
+        let (engine, recorder) = engine(&gw.base_url);
+        quick_retry(&engine, 20, 5000);
+        insert_call(&engine, "c1", "tok");
+        engine.hangup("c1".into()).unwrap();
+        assert!(eventually(|| recorder.auth_required() == 1));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(count(&gw, "/v1/calls/tok/hangup"), 1, "waits for a token");
+        engine.set_gateway_token("fresh".into());
+        assert!(eventually(|| count(&gw, "/v1/calls/tok/hangup") == 2));
+    }
+
+    #[test]
+    fn a_cleared_token_stops_the_retries() {
+        let gw = MockGateway::start(|_| (0, String::new()));
+        let (engine, _) = engine(&gw.base_url);
+        quick_retry(&engine, 200, 5000);
+        insert_call(&engine, "c1", "tok");
+        engine.hangup("c1".into()).unwrap();
+        assert!(eventually(|| count(&gw, "/v1/calls/tok/hangup") == 2));
+        engine.set_gateway_token(String::new());
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(count(&gw, "/v1/calls/tok/hangup"), 2);
+    }
+
+    #[test]
+    fn a_dropped_engine_is_not_asked_for_a_token() {
+        let gw = MockGateway::start(|_| {
+            std::thread::sleep(Duration::from_millis(300));
+            (401, "{}".into())
+        });
+        let (engine, recorder) = engine(&gw.base_url);
+        insert_call(&engine, "c1", "tok");
+        engine.hangup("c1".into()).unwrap();
+        let dispatcher = Arc::downgrade(&engine.events);
+        drop(engine);
+        assert!(eventually(|| dispatcher.upgrade().is_none()));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(*recorder.auth_required.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_hangup_that_cannot_be_delivered_is_given_up() {
+        // The connection is dropped without an answer.
+        let gw = MockGateway::start(|_| (0, String::new()));
+        let (engine, recorder) = engine(&gw.base_url);
+        engine
+            .gateway
+            .set_hangup_retry(gateway_client::HangupRetry {
+                first: Duration::from_millis(20),
+                max: Duration::from_millis(40),
+                give_up: Duration::from_millis(300),
+            });
+        insert_call(&engine, "c1", "tok");
+
+        engine.hangup("c1".into()).unwrap();
+
+        assert!(eventually(|| count(&gw, "/v1/calls/tok/hangup") >= 4));
+        std::thread::sleep(Duration::from_millis(600));
+        let sent = count(&gw, "/v1/calls/tok/hangup");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(count(&gw, "/v1/calls/tok/hangup"), sent);
+        assert_eq!(recorder.errors().len(), 1);
     }
 
     #[test]
