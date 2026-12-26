@@ -17,6 +17,8 @@ use crate::types::*;
 
 // ── Platform Audio Bridge ──────────────────────────────────────────────────
 
+mod opus_rx;
+
 /// Callback trait for platform audio I/O.
 /// Implemented by the Android (Oboe/AudioTrack) or iOS (AudioUnit) layer.
 pub trait PlatformAudioBridge: Send + Sync + 'static {
@@ -644,6 +646,7 @@ impl MobileMediaSession {
                     .unwrap();
 
                 rt.block_on(async move {
+                    let mut opus_rx = opus_rx::OpusRx::default();
                     let mut payload_type = codec.payload_type();
                     let mut sample_rate = sample_rate;
                     let mut frame_samples = frame_samples;
@@ -698,6 +701,7 @@ impl MobileMediaSession {
                                 continue;
                             };
                             decoder = next;
+                            opus_rx = Default::default();
                             payload_type = selected.payload_type();
                             sample_rate = selected.pcm_rate();
                             frame_samples = sample_rate / 50;
@@ -770,6 +774,7 @@ impl MobileMediaSession {
                         if on_hold.load(Ordering::Relaxed) {
                             // What goes unread while held is not loss.
                             locked(&rx_quality).pause(std::time::Instant::now());
+                            opus_rx = Default::default();
                             continue;
                         }
                         // Authenticated audio from the peer: not recovering.
@@ -793,24 +798,34 @@ impl MobileMediaSession {
                             std::time::Instant::now(),
                         );
                         if is_event || header.payload_type != payload_type {
+                            opus_rx = Default::default();
                             continue;
                         }
 
                         // RtpView excludes both extensions and RTP padding.
                         let payload = header.payload;
                         if payload.is_empty() {
+                            opus_rx = Default::default();
                             continue;
                         }
 
-                        // Decode to PCM
-                        let mut pcm = Vec::with_capacity(frame_samples as usize);
-                        decoder.decode(payload, &mut pcm);
+                        let frames = if decoder.codec_type() == rtp_engine::CodecType::Opus {
+                            opus_rx.decode(&mut *decoder, &header)
+                        } else {
+                            let mut pcm = Vec::with_capacity(frame_samples as usize);
+                            decoder.decode(payload, &mut pcm);
+                            [None, Some(pcm)]
+                        };
 
-                        if !pcm.is_empty()
-                            && !rx_paused.load(Ordering::Acquire)
-                            && rx_generation.load(Ordering::Acquire) == generation
-                            && running.load(Ordering::Acquire)
-                        {
+                        for mut pcm in frames.into_iter().flatten() {
+                            if pcm.is_empty()
+                                || rx_paused.load(Ordering::Acquire)
+                                || rx_generation.load(Ordering::Acquire) != generation
+                                || !running.load(Ordering::Acquire)
+                                || on_hold.load(Ordering::Acquire)
+                            {
+                                continue;
+                            }
                             let conference = locked(&conference_rx).clone();
                             if conference.is_none() && confirmed.load(Ordering::Acquire) {
                                 playback.process(&mut pcm, sample_rate);
@@ -4772,6 +4787,65 @@ mod srtp_receive_tests {
             played.iter().all(|frame| *frame == expected),
             "playback is not the peer's audio"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn encrypted_opus_recovers_one_gap_and_does_not_replay_a_late_frame() {
+        use rtp_engine::codec::{AudioDecoder, AudioEncoder, OpusDecoder, OpusEncoder};
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let session = MobileMediaSession::new(peer.local_addr().unwrap(), AudioCodec::Opus)
+            .await
+            .unwrap();
+        let target = ("127.0.0.1", session.local_port());
+        let (_, ours) = rtp_engine::srtp::SrtpContext::generate().unwrap();
+        let (mut sender, theirs) = rtp_engine::srtp::SrtpContext::generate().unwrap();
+        session.set_srtp_keys(&ours, &theirs).unwrap();
+        let mut enc = OpusEncoder::new().unwrap();
+        let mut dec = OpusDecoder::new().unwrap();
+        let mut packets = Vec::new();
+        let mut expected = Vec::new();
+        for seq in 0..12u16 {
+            let mut payload = vec![];
+            let input: Vec<_> = (0..960)
+                .map(|i| (10000. * ((i + usize::from(seq) * 960) as f64 * 0.023).sin()) as i16)
+                .collect();
+            assert_eq!(enc.encode(&input, &mut payload), 960);
+            let mut pkt = vec![0x80, AudioCodec::Opus.payload_type()];
+            pkt.extend(seq.to_be_bytes());
+            pkt.extend((u32::from(seq) * 960).to_be_bytes());
+            pkt.extend(42u32.to_be_bytes());
+            pkt.extend(&payload);
+            packets.push(sender.protect_rtp(&pkt).unwrap());
+            if seq == 7 {
+                continue;
+            }
+            if seq == 8 {
+                let mut recovered = vec![];
+                dec.conceal_loss(960, Some(&payload), &mut recovered);
+                expected.push(recovered);
+            }
+            let mut primary = vec![];
+            dec.decode(&payload, &mut primary);
+            expected.push(primary);
+        }
+        let bridge = Arc::new(Collect::default());
+        session.start_with_bridge(bridge.clone());
+        packets.swap(7, 8);
+        for pkt in packets {
+            peer.send_to(&pkt, target).await.unwrap();
+        }
+        for _ in 0..100 {
+            if bridge.0.lock().unwrap().len() >= expected.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.stop();
+        let played = bridge.0.lock().unwrap();
+        assert_eq!(played.len(), expected.len());
+        for (i, (audio, reference)) in played.iter().zip(expected).enumerate() {
+            assert!(audio == &reference, "incorrect audio at frame {i}");
+        }
     }
 
     #[tokio::test]

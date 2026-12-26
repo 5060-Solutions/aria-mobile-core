@@ -75,7 +75,7 @@ Allocate the ID before scheduling the worker. Call `engine.hangup` with that ID 
 | [Push gateway][gateway] | Authenticated signaling, SIP transactions and incoming push notifications |
 | [rtp-engine with Rust Opus][rtp] | Codecs, RTP packets, STUN and SRTP used by the Rust media session |
 
-Rust 1.98 or newer is required. Both platforms use the pinned engine revision with the Rust `opura` codec. Include [the Opus notices](OPUS-NOTICES.txt) with distributed binaries.
+Rust 1.98 or newer is required. Both platforms use the pinned engine revision with the Rust `kodecs-opus` codec. Include [the Opus notices](OPUS-NOTICES.txt) with distributed binaries.
 
 Audio flows between the phone and the negotiated endpoint, often a PBX relay. The HTTP gateway carries signaling. The core offers Opus, PCMU, PCMA, G.722 and G.729, and negotiates telephone events for DTMF. The mobile build uses platform audio devices. For [one-to-one video](docs/video.md), the core negotiates H.264 or VP8 and moves compressed pictures over a separate RTP/RTCP pair. The phone app owns camera permission, explicit sharing, the encoder and the display.
 
