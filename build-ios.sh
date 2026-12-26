@@ -29,7 +29,7 @@ if [ "$MODE" = "release" ]; then
     TARGET_DIR="release"
 fi
 
-# Deployment targets (match aria-ios build-rust.sh); the C deps (aws-lc, opus)
+# Deployment targets (match aria-ios build-rust.sh); the C dependencies (including aws-lc)
 # read these through the cc crate. Each slice sees only its own platform's
 # variables: clang refuses to compile at all when both IPHONEOS_ and
 # WATCHOS_DEPLOYMENT_TARGET are in the environment ("conflicting deployment

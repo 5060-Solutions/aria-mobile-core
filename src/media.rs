@@ -4660,8 +4660,7 @@ pub(crate) mod recording_tests {
 }
 
 /// Opus goes through the same `rtp_engine::codec` factory the media pipeline
-/// uses, so this proves the libopus this crate links (opusic-sys, libopus 1.6.1
-/// since rtp-engine 07b937b) encodes and decodes for every target that runs it.
+/// uses, exercising the Rust Opus backend on each target that runs this test.
 #[cfg(test)]
 mod opus_codec_tests {
     use rtp_engine::codec::{create_decoder, create_encoder};
