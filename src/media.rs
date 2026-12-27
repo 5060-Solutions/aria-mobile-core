@@ -941,6 +941,14 @@ impl MobileMediaSession {
                         }
                     };
 
+                    // Keep speech encoding within the phone CPU budget without
+                    // changing the packet duration, bandwidth or FEC policy.
+                    if codec_type == rtp_engine::CodecType::Opus {
+                        if let Err(e) = encoder.set_opus_complexity(5) {
+                            log::warn!("Keeping default Opus complexity: {e}");
+                        }
+                    }
+                    let mut silence = vec![0i16; frame_samples as usize];
                     let mut pacer = FramePacer::new(std::time::Duration::from_millis(20));
                     let late_sends = Arc::clone(&late_sends_tx);
 
@@ -968,16 +976,21 @@ impl MobileMediaSession {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
                         // Get mic audio from platform
-                        let pcm = if on_hold.load(Ordering::Relaxed) {
-                            vec![0i16; frame_samples as usize]
+                        let mut owned;
+                        let mut mixed_audio;
+                        let pcm: &mut [i16] = if on_hold.load(Ordering::Relaxed) {
+                            silence.fill(0);
+                            &mut silence
                         } else if let Some((conference, leg @ 1..)) = &conference {
                             // A conference's second leg sends what the mixer
                             // made for it: the microphone and the first far
                             // end. Only the first leg reads the microphone.
-                            conference.pop_tx(*leg, frame_samples as usize)
+                            owned = conference.pop_tx(*leg, frame_samples as usize);
+                            &mut owned
                         } else {
                             let mic = if muted.load(Ordering::Relaxed) {
-                                vec![0i16; frame_samples as usize]
+                                silence.fill(0);
+                                &mut silence
                             } else {
                                 let mut captured = capture_frame(
                                     &*bridge,
@@ -995,7 +1008,8 @@ impl MobileMediaSession {
                                     || !running.load(Ordering::Acquire)
                                 {
                                     filters.reset_mic();
-                                    vec![0i16; frame_samples as usize]
+                                    silence.fill(0);
+                                    &mut silence
                                 } else {
                                     if conference.is_none() {
                                         capture.process(&mut captured, sample_rate);
@@ -1030,16 +1044,18 @@ impl MobileMediaSession {
                                         }
                                     }
 
-                                    captured
+                                    owned = captured;
+                                    &mut owned
                                 }
                             };
                             match &conference {
                                 // The first leg drives the conference: one
                                 // microphone frame, mixed with both far ends.
                                 Some((conference, _)) => {
-                                    let mixed = conference.mix_frame(&mic);
+                                    let mixed = conference.mix_frame(mic);
                                     bridge.on_playback_audio(mixed.speaker, sample_rate);
-                                    mixed.to_first
+                                    mixed_audio = mixed.to_first;
+                                    &mut mixed_audio
                                 }
                                 None => mic,
                             }
@@ -1048,13 +1064,12 @@ impl MobileMediaSession {
                         // The consent tone goes on top of whatever is sent
                         // (silence when muted or held), before the recording
                         // takes the frame, so the recording holds it too.
-                        let mut pcm = pcm;
                         {
                             let mut slot = consent_tone_tx
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if let Some(tone) = slot.as_mut() {
-                                if tone.mix(&mut pcm, sample_rate) {
+                                if tone.mix(pcm, sample_rate) {
                                     *slot = None;
                                 }
                             }
@@ -1067,7 +1082,7 @@ impl MobileMediaSession {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .as_ref()
                         {
-                            recorder.write_frame(&pcm);
+                            recorder.write_frame(pcm);
                         }
 
                         // A local cue (the reconnecting beep, the connecting
@@ -1095,7 +1110,7 @@ impl MobileMediaSession {
                         if header.write_packet(&[], &mut packet).is_none() {
                             continue;
                         }
-                        encoder.encode(&pcm, &mut packet);
+                        encoder.encode(pcm, &mut packet);
                         if packet.len() == 12 {
                             continue;
                         }
